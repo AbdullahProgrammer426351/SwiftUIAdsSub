@@ -1,0 +1,125 @@
+import Foundation
+import FirebaseCore
+import FirebaseRemoteConfig
+
+public struct AdUnits {
+    public let banner, native, interstitial, frequencyInterstitial, appOpen, frequencyAppOpen, rewarded: String
+
+    public init(banner: String = "", native: String = "", interstitial: String = "",
+                frequencyInterstitial: String = "", appOpen: String = "",
+                frequencyAppOpen: String = "", rewarded: String = "") {
+        self.banner = banner
+        self.native = native
+        self.interstitial = interstitial
+        self.frequencyInterstitial = frequencyInterstitial
+        self.appOpen = appOpen
+        self.frequencyAppOpen = frequencyAppOpen
+        self.rewarded = rewarded
+    }
+}
+
+public struct AdSettings {
+    public let google: AdUnits
+    public let yandex: AdUnits?
+    public let enableYandex: Bool
+    public let enableMetaMediation: Bool
+    public let russianMarketUsesAdsInsteadOfSubscription: Bool
+    public let remoteConfigSuffix: String?
+
+    public init(google: AdUnits, yandex: AdUnits? = nil, enableYandex: Bool = true,
+                enableMetaMediation: Bool = true,
+                russianMarketUsesAdsInsteadOfSubscription: Bool = false,
+                remoteConfigSuffix: String? = nil) {
+        self.google = google
+        self.yandex = yandex
+        self.enableYandex = enableYandex
+        self.enableMetaMediation = enableMetaMediation
+        self.russianMarketUsesAdsInsteadOfSubscription = russianMarketUsesAdsInsteadOfSubscription
+        self.remoteConfigSuffix = remoteConfigSuffix
+    }
+
+    static var current = AdSettings(google: AdUnits())
+
+    var canUseYandex: Bool {
+        enableYandex && (yandex != nil || RegionDetectionManager.shared.debugProviderOverride() == .yandex)
+    }
+}
+
+@MainActor
+enum AdConfigurationLoader {
+    private static let googleTest = AdUnits(
+        banner: "ca-app-pub-3940256099942544/2435281174",
+        native: "ca-app-pub-3940256099942544/3986624511",
+        interstitial: "ca-app-pub-3940256099942544/4411468910",
+        frequencyInterstitial: "ca-app-pub-3940256099942544/4411468910",
+        appOpen: "ca-app-pub-3940256099942544/5575463023",
+        frequencyAppOpen: "ca-app-pub-3940256099942544/5575463023",
+        rewarded: "ca-app-pub-3940256099942544/1712485313"
+    )
+    private static let yandexTest = AdUnits(
+        banner: "demo-banner-yandex", native: "demo-native-app-yandex",
+        interstitial: "demo-interstitial-yandex", frequencyInterstitial: "demo-interstitial-yandex",
+        appOpen: "demo-appopenad-yandex", frequencyAppOpen: "demo-appopenad-yandex",
+        rewarded: "demo-rewarded-yandex"
+    )
+    private static let formats = [
+        "bannerAdStatus", "nativeAdStatus", "interstitialAdStatus", "frequencyinterstitialAdStatus",
+        "appOpenAdStatus", "frequency_appOpenAdStatus", "rewardedAdStatus"
+    ]
+
+    static func load() async {
+        let settings = AdSettings.current
+        let remote: RemoteConfig?
+        if let suffix = settings.remoteConfigSuffix, FirebaseApp.app() != nil {
+            let config = RemoteConfig.remoteConfig()
+            var defaults = Dictionary(uniqueKeysWithValues: formats.map { ("\($0)_\(suffix)", NSNumber(value: true)) })
+            defaults["enableTestAds_\(suffix)"] = NSNumber(value: false)
+            defaults["enableYandexTestAds_\(suffix)"] = NSNumber(value: false)
+            config.setDefaults(defaults)
+            let fetchSettings = RemoteConfigSettings()
+            fetchSettings.fetchTimeout = 5
+            config.configSettings = fetchSettings
+            remote = config
+            do {
+                _ = try await config.fetchAndActivate()
+            } catch {
+                AdDiagnostics.error(provider: "RemoteConfig", format: "configuration", action: "fetch", error: error)
+            }
+        } else {
+            remote = nil
+        }
+
+        func value(_ key: String, default fallback: Bool) -> Bool {
+            guard let remote, let suffix = settings.remoteConfigSuffix else { return fallback }
+            return remote["\(key)_\(suffix)"].boolValue
+        }
+
+        var google = settings.google
+        var yandex = settings.yandex ?? AdUnits()
+        #if DEBUG
+        let override = RegionDetectionManager.shared.debugProviderOverride()
+        if override == .googleMediation || value("enableTestAds", default: false) { google = googleTest }
+        if settings.enableYandex && (override == .yandex || value("enableYandexTestAds", default: false)) { yandex = yandexTest }
+        #endif
+
+        func enabled(_ key: String, _ unit: String) -> String {
+            value(key, default: true) ? unit.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        }
+
+        let ids = AdsId.shared
+        ids.BANNER_ID = enabled("bannerAdStatus", google.banner)
+        ids.NATIVE_ID = enabled("nativeAdStatus", google.native)
+        ids.INTERSTITIAL_ID = enabled("interstitialAdStatus", google.interstitial)
+        ids.FREQUENCY_INTERSTITIAL_ID = enabled("frequencyinterstitialAdStatus", google.frequencyInterstitial)
+        ids.APP_OPEN_ID = enabled("appOpenAdStatus", google.appOpen)
+        ids.FREQUENCY_APP_OPEN_ID = enabled("frequency_appOpenAdStatus", google.frequencyAppOpen)
+        ids.REWARDED_ID = enabled("rewardedAdStatus", google.rewarded)
+        ids.YANDEX_BANNER_ID = enabled("bannerAdStatus", yandex.banner)
+        ids.YANDEX_NATIVE_ID = enabled("nativeAdStatus", yandex.native)
+        ids.YANDEX_INTERSTITIAL_ID = enabled("interstitialAdStatus", yandex.interstitial)
+        ids.YANDEX_FREQUENCY_INTERSTITIAL_ID = enabled("frequencyinterstitialAdStatus", yandex.frequencyInterstitial)
+        ids.YANDEX_APP_OPEN_ID = enabled("appOpenAdStatus", yandex.appOpen)
+        ids.YANDEX_FREQUENCY_APP_OPEN_ID = enabled("frequency_appOpenAdStatus", yandex.frequencyAppOpen)
+        ids.YANDEX_REWARDED_ID = enabled("rewardedAdStatus", yandex.rewarded)
+    }
+}
