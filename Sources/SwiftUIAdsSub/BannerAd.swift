@@ -140,6 +140,7 @@ public struct BannerAd: View {
     @StateObject var subHandler = AdFlowEntitlement.shared
     private let onLoadStateChange: (Bool) -> Void
     @State private var bannerHeight: CGFloat = 0
+    @State private var isSDKReady = TrackingManager.shared.isAdsSDKReady
     @State private var consentRevision = 0
 
     public init(onLoadStateChange: @escaping (Bool) -> Void = { _ in }) {
@@ -147,24 +148,34 @@ public struct BannerAd: View {
     }
     public var body: some View {
         Group {
-            if TrackingManager.shared.isAdServingAllowed && TrackingManager.shared.isAdsSDKReady && !subHandler.hasActiveSubscription {
+            if isSDKReady,
+               TrackingManager.shared.isAdServingAllowed,
+               !subHandler.hasActiveSubscription {
                 GeometryReader { g in
-                    let width = max(g.size.width, 1)
-                    let adSize = currentOrientationAnchoredAdaptiveBanner(width: width)
+                    let width = g.size.width.rounded(.down)
 
-                    if TrackingManager.shared.shouldUseYandexAds {
+                    if width > 0, TrackingManager.shared.shouldUseYandexAds {
                         YandexBannerViewContainer(width: width, onLoadStateChange: onLoadStateChange, onHeightChange: updateHeight)
                             .id(Int(width))
                             .frame(width: width, height: bannerHeight)
-                    } else if !adIdViewModel.BANNER_ID.isEmpty {
+                    } else if width > 0, !adIdViewModel.BANNER_ID.isEmpty {
+                        let adSize = currentOrientationAnchoredAdaptiveBanner(width: width)
                         BannerViewContainer(adSize, onLoadStateChange: onLoadStateChange, onHeightChange: updateHeight)
-                            .id(Int(width))
-                            .frame(width: width, height: bannerHeight)
+                            .id(width)
+                            .frame(width: adSize.size.width, height: adSize.size.height)
+                            .frame(height: bannerHeight)
+                            .clipped()
                     }
                 }
                 .frame(height: bannerHeight, alignment: .center)
                 .id(consentRevision)
             }
+        }
+        .onAppear {
+            isSDKReady = TrackingManager.shared.isAdsSDKReady
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .adsSDKDidInitialize)) { _ in
+            isSDKReady = TrackingManager.shared.isAdsSDKReady
         }
         .onReceive(NotificationCenter.default.publisher(for: .adsConsentStateDidChange)) { _ in
             bannerHeight = 0
