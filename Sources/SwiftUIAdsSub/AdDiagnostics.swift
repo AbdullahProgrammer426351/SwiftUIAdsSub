@@ -1,15 +1,13 @@
 #if os(iOS)
 import Foundation
 import GoogleMobileAds
+import YandexMobileAds
 
 enum AdDiagnostics {
     #if DEBUG
-    private static let requestLock = NSLock()
-    private static var requestSequence: UInt64 = 0
+    @MainActor private static var requestSequence: UInt64 = 0
 
-    private static func nextRequestSequence() -> UInt64 {
-        requestLock.lock()
-        defer { requestLock.unlock() }
+    @MainActor private static func nextRequestSequence() -> UInt64 {
         requestSequence += 1
         return requestSequence
     }
@@ -25,7 +23,7 @@ enum AdDiagnostics {
         event(provider, "request started format=\(format), idMode=\(idMode)")
     }
 
-    static func googleRequest(format: String, adUnitID: String) {
+    @MainActor static func googleRequest(format: String, adUnitID: String) {
         let mode = adUnitID.contains("3940256099942544") ? "test" : "production"
         let npa = TrackingManager.shared.isPersonalizedAdsAllowed ? "not_set" : "1"
         #if DEBUG
@@ -230,5 +228,159 @@ enum AdDiagnostics {
         }
     }
     #endif
+}
+
+@MainActor
+final class AdRequestTrace {
+    private struct TelemetryContext {
+        let id: UUID
+        let revision: UInt64
+        let started: ContinuousClock.Instant
+    }
+
+    let placement: AdPlacement
+    var provider: AdTelemetryEvent.Provider
+    let origin: AdTelemetryEvent.Origin
+    private let telemetry: TelemetryContext?
+    var impression = false
+    var paid = false
+    var presented = false
+    var showRequested = false
+    var discarded = false
+
+    init(_ placement: AdPlacement, provider: AdTelemetryEvent.Provider, origin: AdTelemetryEvent.Origin) {
+        self.placement = placement
+        self.provider = provider
+        self.origin = origin
+        telemetry = AdDiagnostics.telemetrySink.map { _ in
+            TelemetryContext(id: UUID(), revision: AdDiagnostics.configRevision, started: .now)
+        }
+    }
+
+    func emit(_ kind: AdTelemetryEvent.Kind) {
+        guard let telemetry, let sink = AdDiagnostics.telemetrySink else { return }
+        let event = AdTelemetryEvent(requestID: telemetry.id, placement: placement, provider: provider, origin: origin,
+                                     configRevision: telemetry.revision, elapsed: telemetry.started.duration(to: .now).adSeconds, kind: kind)
+        DispatchQueue.main.async { sink(event) }
+    }
+
+    func loadFailed(_ error: Error) {
+        guard telemetry != nil, AdDiagnostics.telemetrySink != nil else { return }
+        let error = error as NSError
+        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let domain = error.domain.count <= 100 && error.domain.unicodeScalars.allSatisfy(safe.contains)
+            ? error.domain : "other"
+        emit(.loadFailed(code: error.code, domain: domain))
+    }
+
+    func discard(_ reason: AdTelemetryEvent.DiscardReason) {
+        guard !discarded, !impression else { return }
+        discarded = true
+        emit(.discarded(reason: reason))
+    }
+}
+
+@MainActor
+extension AdDiagnostics {
+    static var telemetrySink: (@MainActor (AdTelemetryEvent) -> Void)?
+    static var configRevision: UInt64 = 0
+    private static let traces = NSMapTable<AnyObject, AdRequestTrace>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory
+    )
+
+    static var selectedProvider: AdTelemetryEvent.Provider {
+        TrackingManager.shared.shouldUseYandexAds ? .yandex : .google
+    }
+
+    static func begin(_ placement: AdPlacement, provider: AdTelemetryEvent.Provider,
+                      origin: AdTelemetryEvent.Origin = .libraryRequest) -> AdRequestTrace? {
+        guard telemetrySink != nil || placement.isFullscreen else { return nil }
+        let trace = AdRequestTrace(placement, provider: provider, origin: origin)
+        trace.emit(.requestStarted)
+        return trace
+    }
+
+    static func filled(_ trace: AdRequestTrace?, creative: AnyObject, response: ResponseInfo? = nil) {
+        guard let trace else { return }
+        if telemetrySink != nil, let winner = response?.loadedAdNetworkResponseInfo {
+            let names = [winner.adSourceName, winner.adNetworkClassName].compactMap { $0?.lowercased() }
+            if names.contains(where: { $0.contains("facebook") || $0.contains("meta") }) {
+                trace.provider = .metaMediated
+            }
+        }
+        traces.setObject(trace, forKey: creative)
+        trace.emit(.filled)
+    }
+
+    static func trace(for creative: AnyObject) -> AdRequestTrace? { traces.object(forKey: creative) }
+
+    static func discard<Creative>(_ cache: CachedAd<Creative>?, reason: AdTelemetryEvent.DiscardReason) {
+        guard let cache else { return }
+        trace(for: cache.creative as AnyObject)?.discard(reason)
+    }
+
+    static func opportunityDiscarded(_ placement: AdPlacement, reason: AdTelemetryEvent.DiscardReason,
+                                     showRequested: Bool = false) {
+        guard telemetrySink != nil else { return }
+        let trace = AdRequestTrace(placement, provider: selectedProvider, origin: .opportunity)
+        if showRequested { trace.emit(.showRequested) }
+        trace.discard(reason)
+    }
+
+    static func requestShow(_ trace: AdRequestTrace?) {
+        guard let trace, !trace.showRequested else { return }
+        trace.showRequested = true
+        trace.emit(.showRequested)
+    }
+
+    static func presented(_ creative: AnyObject) {
+        guard let trace = trace(for: creative), !trace.presented else { return }
+        requestShow(trace)
+        trace.presented = true
+        trace.emit(.presented)
+    }
+
+    static func confirmed(_ creative: AnyObject) {
+        guard let trace = trace(for: creative), !trace.impression else { return }
+        presented(creative)
+        trace.impression = true
+        AdFrequencyGovernor.shared.recordImpression(trace.placement)
+        trace.emit(.impressionConfirmed)
+    }
+
+    static func paid(_ creative: AnyObject, value: AdValue) {
+        guard telemetrySink != nil, let trace = trace(for: creative), !trace.paid else { return }
+        let precision: String
+        switch value.precision {
+        case .unknown: precision = "unknown"
+        case .estimated: precision = "estimated"
+        case .publisherProvided: precision = "publisherProvided"
+        case .precise: precision = "precise"
+        @unknown default: precision = "unknown"
+        }
+        trace.paid = true
+        trace.emit(.paidValue(value: value.value.decimalValue, currency: value.currencyCode, precision: precision))
+    }
+
+    static func yandexImpression(_ creative: AnyObject, data: (any ImpressionData)?) {
+        confirmed(creative)
+        guard telemetrySink != nil, let trace = trace(for: creative), !trace.paid,
+              let raw = data?.rawData.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+              let currency = json["currency"] as? String, currency.utf8.count == 3,
+              currency.utf8.allSatisfy({ (65...90).contains($0) }),
+              let amount = (json["revenue"] as? String) ?? (json["revenue"] as? NSNumber)?.stringValue,
+              let value = Decimal(string: amount, locale: Locale(identifier: "en_US_POSIX")), !value.isNaN else { return }
+        let rawPrecision = (json["precision"] as? String)?.lowercased() ?? ""
+        let precision = ["precise", "estimated", "publisher_defined"].contains(rawPrecision)
+            ? rawPrecision : "unknown"
+        trace.paid = true
+        trace.emit(.paidValue(value: value, currency: currency, precision: precision))
+    }
+
+    nonisolated static func onMain(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread { MainActor.assumeIsolated { work() } }
+        else { DispatchQueue.main.async { work() } }
+    }
 }
 #endif

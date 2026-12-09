@@ -9,6 +9,30 @@ enum AdLoadPolicy {
     static let maxFailureDelay: TimeInterval = 300
     static let metaRateLimitDelay: TimeInterval = 1800
 
+    @MainActor
+    static func isConfigured(_ placement: AdPlacement) -> Bool {
+        let ids = AdsId.shared
+        let useYandex = TrackingManager.shared.shouldUseYandexAds
+        let unit: String
+        switch placement {
+        case .splashAppOpen: unit = useYandex ? ids.YANDEX_APP_OPEN_ID : ids.APP_OPEN_ID
+        case .frequencyAppOpen: unit = useYandex ? ids.YANDEX_FREQUENCY_APP_OPEN_ID : ids.FREQUENCY_APP_OPEN_ID
+        case .interstitial: unit = useYandex ? ids.YANDEX_INTERSTITIAL_ID : ids.INTERSTITIAL_ID
+        case .frequencyInterstitial: unit = useYandex ? ids.YANDEX_FREQUENCY_INTERSTITIAL_ID : ids.FREQUENCY_INTERSTITIAL_ID
+        case .rewarded: unit = useYandex ? ids.YANDEX_REWARDED_ID : ids.REWARDED_ID
+        case .banner: unit = useYandex ? ids.YANDEX_BANNER_ID : ids.BANNER_ID
+        case .native: unit = useYandex ? ids.YANDEX_NATIVE_ID : ids.NATIVE_ID
+        }
+        return !unit.isEmpty
+    }
+
+    @MainActor
+    static func permitsFullscreenLoad(_ placement: AdPlacement) -> Bool {
+        guard let reason = AdFrequencyGovernor.shared.block(for: placement) else { return true }
+        AdDiagnostics.opportunityDiscarded(placement, reason: reason)
+        return false
+    }
+
     static func isMetaRateLimited(_ error: Error) -> Bool {
         AdDiagnostics.metaErrorCode(in: error) == 1002
     }

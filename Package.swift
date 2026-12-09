@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "SwiftUIAdsSub",
+    defaultLocalization: "en",
     platforms: [.iOS(.v16)],
     products: [.library(name: "SwiftUIAdsSub", targets: ["SwiftUIAdsSub"])],
     dependencies: [
@@ -17,6 +18,6 @@ let package = Package(
         .product(name: "YandexMobileAds", package: "yandex-ads-sdk-ios"),
         .product(name: "FirebaseCore", package: "firebase-ios-sdk"),
         .product(name: "FirebaseRemoteConfig", package: "firebase-ios-sdk"),
-    ])],
+    ], resources: [.process("Resources")])],
     swiftLanguageModes: [.v5]
 )

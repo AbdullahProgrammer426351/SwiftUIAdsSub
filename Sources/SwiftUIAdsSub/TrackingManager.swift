@@ -4,11 +4,14 @@ import Foundation
 #if os(iOS)
 import AppTrackingTransparency
 import GoogleMobileAds
+import UIKit
+import UserMessagingPlatform
 #if canImport(FBAudienceNetwork)
 import FBAudienceNetwork
 #endif
 import YandexMobileAds
 
+@MainActor
 final class TrackingManager {
     static let shared = TrackingManager()
 
@@ -16,9 +19,14 @@ final class TrackingManager {
         case notStarted, initializing, initialized, failed
     }
 
-    var isPersonalizedAdsAllowed = false
-    var isAdServingAllowed = false
+    private(set) var isPersonalizedAdsAllowed = false
+    private(set) var isAdServingAllowed = false
     private(set) var attStatus: ATTrackingManager.AuthorizationStatus
+    private(set) var privacyRevision: UInt64 = 0
+    private var latestConsentStatus: ConsentStatus?
+    private var pendingATTCompletions: [(ATTrackingManager.AuthorizationStatus) -> Void] = []
+    private var isRequestingATT = false
+    private var activationObserver: NSObjectProtocol?
     private(set) var initializationState: InitializationState = .notStarted
     private var pendingInitializationCompletions: [() -> Void] = []
     private var initializedProvider: RegionDetectionManager.AdProvider?
@@ -33,65 +41,113 @@ final class TrackingManager {
     var shouldUseYandexAds: Bool { RegionDetectionManager.shared.provider == .yandex }
 
     private init() {
-        if #available(iOS 14, *) {
-            attStatus = ATTrackingManager.trackingAuthorizationStatus
-        } else {
-            attStatus = .authorized
-        }
-    }
-
-    func requestATT(completion: @escaping (ATTrackingManager.AuthorizationStatus) -> Void) {
-        guard #available(iOS 14, *) else {
-            updateATTStatus(.authorized)
-            completion(.authorized)
-            return
-        }
-
-        let status = ATTrackingManager.trackingAuthorizationStatus
-        guard status == .notDetermined,
-              let usageDescription = Bundle.main.object(forInfoDictionaryKey: "NSUserTrackingUsageDescription") as? String,
-              !usageDescription.isEmpty else {
-            updateATTStatus(status)
-            completion(status)
-            return
-        }
-
-        ATTrackingManager.requestTrackingAuthorization { [weak self] newStatus in
-            DispatchQueue.main.async {
-                self?.updateATTStatus(newStatus)
-                completion(newStatus)
+        attStatus = ATTrackingManager.trackingAuthorizationStatus
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshATTOnActivation()
             }
         }
     }
 
-    func updateATTStatus(_ status: ATTrackingManager.AuthorizationStatus) {
-        attStatus = status
+    deinit {
+        if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
     }
 
-    @MainActor
-    func updateConsentState(canRequestAds: Bool, allowsPersonalizedAds: Bool) {
-        dispatchPrecondition(condition: .onQueue(.main))
-        let servingChanged = isAdServingAllowed != canRequestAds
-        let personalizationChanged = isPersonalizedAdsAllowed != allowsPersonalizedAds
+    func requestATT(completion: @escaping (ATTrackingManager.AuthorizationStatus) -> Void) {
+        pendingATTCompletions.append(completion)
+        refreshATTOnActivation()
+    }
+
+    func refreshATTOnActivation() {
+        updateATTStatus(ATTrackingManager.trackingAuthorizationStatus)
+        guard !isRequestingATT, !pendingATTCompletions.isEmpty else { return }
+        guard attStatus == .notDetermined,
+              !AdSettings.current.audienceTreatment.isAgeRestricted,
+              let usageDescription = Bundle.main.object(forInfoDictionaryKey: "NSUserTrackingUsageDescription") as? String,
+              !usageDescription.isEmpty else {
+            finishATTRequest()
+            return
+        }
+        guard UIApplication.shared.applicationState == .active else { return }
+
+        isRequestingATT = true
+        ATTrackingManager.requestTrackingAuthorization { [weak self] newStatus in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isRequestingATT = false
+                self.updateATTStatus(newStatus)
+                if newStatus == .notDetermined, UIApplication.shared.applicationState != .active {
+                    return
+                }
+                self.finishATTRequest()
+            }
+        }
+    }
+
+    private func finishATTRequest() {
+        let completions = pendingATTCompletions
+        pendingATTCompletions.removeAll()
+        completions.forEach { $0(attStatus) }
+    }
+
+    private func updateATTStatus(_ status: ATTrackingManager.AuthorizationStatus) {
+        guard attStatus != status else { return }
+        attStatus = status
+        if let latestConsentStatus {
+            updateConsentState(canRequestAds: ConsentInformation.shared.canRequestAds, consentStatus: latestConsentStatus)
+        } else {
+            advancePrivacyRevision()
+        }
+    }
+
+    @discardableResult
+    func updateConsentState(canRequestAds: Bool, consentStatus: ConsentStatus) -> Bool {
+        latestConsentStatus = consentStatus
+        let decision = AdPersonalizationResolver.resolve(
+            consentStatus: consentStatus, attStatus: attStatus,
+            requiresMetaAdditionalConsent: shouldUseGoogleAds && AdSettings.current.usesMetaMediation,
+            isAgeRestricted: AdSettings.current.audienceTreatment.isAgeRestricted
+        )
         isAdServingAllowed = canRequestAds
-        isPersonalizedAdsAllowed = canRequestAds && allowsPersonalizedAds
+        isPersonalizedAdsAllowed = canRequestAds && decision.allowsPersonalizedAds
         if shouldUseYandexAds {
             YandexAds.setUserConsent(isPersonalizedAdsAllowed)
         }
         #if canImport(FBAudienceNetwork)
         if shouldUseGoogleAds, AdSettings.current.enableMetaMediation, #unavailable(iOS 17) {
-            FBAdSettings.setAdvertiserTrackingEnabled(isPersonalizedAdsAllowed && isTrackingAuthorized)
+            FBAdSettings.setAdvertiserTrackingEnabled(
+                AdSettings.current.usesMetaMediation && isPersonalizedAdsAllowed && isTrackingAuthorized
+            )
         }
         #endif
 
-        guard servingChanged || personalizationChanged else { return }
         AdDiagnostics.event(
             "Consent",
-            "runtime state updated canRequestAds=\(isAdServingAllowed), personalized=\(isPersonalizedAdsAllowed)"
+            "runtime state updated canRequestAds=\(isAdServingAllowed), personalized=\(isPersonalizedAdsAllowed), reason=\(decision.reason), gdprApplies=\(decision.gdprApplies.map(String.init) ?? "unknown"), attAuthorized=\(decision.attAuthorized), umpStatus=\(consentStatus.rawValue), tcfString=\(decision.hasTCString), acString=\(decision.hasAdditionalConsentString), googlePurposes=\(decision.googlePurposesConsent), googleVendor=\(decision.googleVendorConsent), metaAC=\(decision.metaAdditionalConsent)"
         )
+        advancePrivacyRevision()
+        return isPersonalizedAdsAllowed
+    }
+
+    private func advancePrivacyRevision() {
+        privacyRevision += 1
+        AdCacheInvalidator.invalidateAll()
         NotificationCenter.default.post(name: .adsConsentStateDidChange, object: nil)
-        if !canRequestAds || personalizationChanged {
-            AdCacheInvalidator.invalidateAll()
+    }
+
+    func applyAudienceTreatment(for provider: RegionDetectionManager.AdProvider) {
+        let treatment = AdSettings.current.audienceTreatment
+        switch provider {
+        case .googleMediation:
+            switch treatment {
+            case .generalAudience: MobileAds.shared.requestConfiguration.ageRestrictedTreatment = .unspecified
+            case .underAgeOfConsent: MobileAds.shared.requestConfiguration.ageRestrictedTreatment = .teen
+            case .childDirected: MobileAds.shared.requestConfiguration.ageRestrictedTreatment = .child
+            }
+        case .yandex:
+            YandexAds.setAgeRestricted(treatment.isAgeRestricted)
         }
     }
 
@@ -139,7 +195,11 @@ final class TrackingManager {
             completion()
         case .notStarted:
             pendingInitializationCompletions.append(completion)
+            let previousProvider = RegionDetectionManager.shared.provider
             let provider = RegionDetectionManager.shared.selectProviderAtLaunch()
+            if provider != previousProvider, let latestConsentStatus {
+                updateConsentState(canRequestAds: isAdServingAllowed, consentStatus: latestConsentStatus)
+            }
             hasStartedAdsInitialization = true
             initializedProvider = provider
             initializationState = .initializing
@@ -153,10 +213,12 @@ final class TrackingManager {
     }
 
     private func initialize(provider: RegionDetectionManager.AdProvider, attempt: UUID) {
+        applyAudienceTreatment(for: provider)
         switch provider {
         case .yandex:
+            YandexAds.setUserConsent(isPersonalizedAdsAllowed)
             YandexAds.initializeSDK { [weak self] in
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
                     self?.finishInitialization(for: provider, attempt: attempt)
                 }
             }

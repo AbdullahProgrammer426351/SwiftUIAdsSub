@@ -41,6 +41,7 @@ struct AdProviderSelection {
 }
 
 /// Classifies device settings only; it does not determine physical location.
+@MainActor
 final class RegionDetectionManager {
     static let shared = RegionDetectionManager()
 

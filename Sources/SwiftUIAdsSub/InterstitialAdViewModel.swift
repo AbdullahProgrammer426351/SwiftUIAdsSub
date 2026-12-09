@@ -4,14 +4,14 @@ import UIKit
 import SwiftUI
 import Combine
 
+@MainActor
 public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScreenContentDelegate {
-    private var interstitial: InterstitialAd?
-    private var adCloseCallback: (() -> Void)?
-    private var adCompletedCallback: (() -> Void)?   // ✅ New callback
-    private var adDismissedCallback: (() -> Void)?
+    private var interstitial: CachedAd<InterstitialAd>?
+    private var presentedInterstitial: InterstitialAd?
+    private var presentation: FullscreenOpportunity?
 
-    public static let shared = InterstitialAdViewModel(adType: .normal)
-    public static let f_shared = InterstitialAdViewModel(adType: .frequency)
+    public nonisolated static let shared = InterstitialAdViewModel(adType: .normal)
+    public nonisolated static let f_shared = InterstitialAdViewModel(adType: .frequency)
 
     enum AdType {
         case normal
@@ -19,28 +19,25 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
     }
 
     private let adType: AdType
-    private var isShowingAd = false
     private var isLoading = false
     private var loadGeneration = 0
     private var failureCount = 0
     private var nextLoadAllowedAt: Date?
     private var retryWorkItem: DispatchWorkItem?
-    private var readyPresentationTimeout: DispatchWorkItem?
-    private var pendingReadyPresentation: (
-        onClose: (() -> Void)?,
-        onCompleted: (() -> Void)?,
-        onAdDismissed: (() -> Void)?
-    )?
+    private var pendingReadyPresentation: FullscreenOpportunity?
 
-    init(adType: AdType) {
+    nonisolated init(adType: AdType) {
         self.adType = adType
         super.init()
     }
 
     deinit {
         retryWorkItem?.cancel()
-        readyPresentationTimeout?.cancel()
     }
+
+    private var placement: AdPlacement { adType == .normal ? .interstitial : .frequencyInterstitial }
+    var cacheAge: TimeInterval? { interstitial?.age }
+    var retryEligible: Bool { !isLoading && (nextLoadAllowedAt.map { $0 <= Date() } ?? true) }
 
     private var adUnitId: String {
         switch adType {
@@ -52,7 +49,9 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
     }
 
     // MARK: - Ad Loading
-    func loadInterstitial() {
+    func loadInterstitial(onDemand: Bool = false) {
+        guard (onDemand || AdDemand.shared.isArmed(placement)),
+              AdDemand.shared.launchFinished, AdLoadPolicy.permitsFullscreenLoad(placement) else { return }
         if TrackingManager.shared.shouldUseYandexAds {
             let slot: YandexFullscreenAdManager.Slot = adType == .normal ? .interstitial : .frequencyInterstitial
             let unitID = adType == .normal ? AdsId.shared.YANDEX_INTERSTITIAL_ID : AdsId.shared.YANDEX_FREQUENCY_INTERSTITIAL_ID
@@ -64,13 +63,16 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
         }
 
         Task { @MainActor [weak self] in
-            self?.loadInterstitialOnMainActor()
+            self?.loadInterstitialOnMainActor(onDemand: onDemand)
         }
     }
 
     @MainActor
-    private func loadInterstitialOnMainActor() {
-        guard !isLoading, interstitial == nil else { return }
+    private func loadInterstitialOnMainActor(onDemand: Bool) {
+        guard (onDemand || AdDemand.shared.isArmed(placement)),
+              AdDemand.shared.launchFinished, AdLoadPolicy.permitsFullscreenLoad(placement) else { return }
+        discardExpiredAd()
+        guard !isLoading, presentedInterstitial == nil, interstitial == nil else { return }
         guard TrackingManager.shared.isAdServingAllowed,
               TrackingManager.shared.isAdsSDKReady,
               TrackingManager.shared.shouldUseGoogleAds else { return }
@@ -90,7 +92,7 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
                 "load deferred format=Interstitial \(adType), reason=cooldown, retryIn=\(String(format: "%.1fs", nextLoadAllowedAt.timeIntervalSinceNow))"
             )
             #endif
-            scheduleRetry(after: nextLoadAllowedAt.timeIntervalSinceNow)
+            if AdDemand.shared.isArmed(placement) { scheduleRetry(after: nextLoadAllowedAt.timeIntervalSinceNow) }
             return
         }
 
@@ -107,13 +109,14 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
         Task { @MainActor [weak self] in
             guard let self else { return }
 
+            let trace = AdDiagnostics.begin(placement, provider: .google)
             do {
                 let ad = try await InterstitialAd.load(
                     with: unitID,
                     request: request
                 )
 
-                guard self.loadGeneration == generation else { return }
+                guard self.loadGeneration == generation else { trace?.discard(.superseded); return }
                 self.isLoading = false
                 guard TrackingManager.shared.isAdServingAllowed,
                       TrackingManager.shared.isAdsSDKReady,
@@ -122,15 +125,20 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
                 self.nextLoadAllowedAt = Date().addingTimeInterval(
                     AdLoadPolicy.intervalAfterSuccess(responseInfo: ad.responseInfo)
                 )
-                self.interstitial = ad
-                self.interstitial?.fullScreenContentDelegate = self
+                AdDiagnostics.filled(trace, creative: ad, response: ad.responseInfo)
+                self.interstitial = CachedAd(ad)
+                ad.fullScreenContentDelegate = self
                 print("✅ Interstitial ad loaded successfully (\(self.adType))")
                 AdDiagnostics.logLoaded(ad.responseInfo, format: "Interstitial \(self.adType)")
                 self.presentPendingAdWhenReadyIfPossible()
             } catch {
-                guard self.loadGeneration == generation else { return }
+                guard self.loadGeneration == generation else { trace?.discard(.superseded); return }
+                trace?.loadFailed(error)
                 self.isLoading = false
                 self.handleLoadFailure(error)
+                if let pending = self.pendingReadyPresentation {
+                    FullscreenCoordinator.shared.resolve(pending, .failed(error))
+                }
             }
         }
     }
@@ -166,7 +174,7 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
             "load retry scheduled format=Interstitial \(adType), attempt=\(failureCount), retryIn=\(String(format: "%.1fs", delay))"
         )
         #endif
-        scheduleRetry(after: delay)
+        if AdDemand.shared.isArmed(placement) { scheduleRetry(after: delay) }
     }
 
     @MainActor
@@ -174,7 +182,7 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
         retryWorkItem?.cancel()
 
         let workItem = DispatchWorkItem { [weak self] in
-            self?.loadInterstitial()
+            if let self { AdDemand.shared.warm(self.placement) }
         }
         retryWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + max(delay, 0), execute: workItem)
@@ -183,231 +191,236 @@ public final class InterstitialAdViewModel: NSObject, ObservableObject, FullScre
     // MARK: - Ad Presentation
     /// Waits briefly for an interstitial and presents it when ready, without
     /// requiring the caller to delay its own navigation action.
-    public func showAdWhenReady(
+    public nonisolated func showAdWhenReady(
         timeout: TimeInterval = 4,
         onClose: (() -> Void)? = nil,
         onCompleted: (() -> Void)? = nil,
         onAdDismissed: (() -> Void)? = nil
     ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let provider = TrackingManager.shared.shouldUseYandexAds ? "Yandex" : "Google"
-            guard TrackingManager.shared.isAdServingAllowed,
-                  TrackingManager.shared.isAdsSDKReady else {
-                AdDiagnostics.event(provider, "interstitial skipped reason=adsNotReady")
-                onClose?()
-                return
-            }
-            guard !AdFlowEntitlement.shared.hasActiveSubscription else {
-                AdDiagnostics.event(provider, "interstitial skipped reason=subscribed")
-                onClose?()
-                return
-            }
-            guard !self.isShowingAd else {
-                AdDiagnostics.event(provider, "interstitial skipped reason=alreadyShowing")
-                onClose?()
-                return
-            }
-
-            let selectedUnitID = TrackingManager.shared.shouldUseYandexAds
-                ? (self.adType == .normal ? AdsId.shared.YANDEX_INTERSTITIAL_ID : AdsId.shared.YANDEX_FREQUENCY_INTERSTITIAL_ID)
-                : self.adUnitId
-            guard !selectedUnitID.isEmpty else {
-                AdDiagnostics.event(provider, "interstitial skipped reason=disabledByRemoteConfig")
-                onClose?()
-                return
-            }
-
-            if self.isAdReadyForSelectedProvider {
-                self.showAd(onClose: onClose, onCompleted: onCompleted, onAdDismissed: onAdDismissed)
-                return
-            }
-
-            // Keep one pending presentation per ad type to prevent repeated
-            // taps from opening multiple full-screen ads.
-            self.pendingReadyPresentation = (onClose, onCompleted, onAdDismissed)
-            self.readyPresentationTimeout?.cancel()
-            let timeoutWorkItem = DispatchWorkItem { [weak self] in
-                guard let self, let pending = self.pendingReadyPresentation else { return }
-                self.pendingReadyPresentation = nil
-                AdDiagnostics.event(provider, "interstitial skipped reason=loadTimeout")
-                pending.onClose?()
-            }
-            self.readyPresentationTimeout = timeoutWorkItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timeoutWorkItem)
-
-            AdDiagnostics.event(provider, "interstitial waiting reason=notLoaded, timeout=\(String(format: "%.1fs", timeout))")
-            self.loadAdForPendingPresentation()
-        }
+        enqueueShow(timeout: timeout, onClose: onClose, onCompleted: onCompleted, onAdDismissed: onAdDismissed)
     }
 
-    public func showAd(
+    public nonisolated func showAd(
         onClose: (() -> Void)? = nil,
         onCompleted: (() -> Void)? = nil,
         onAdDismissed: (() -> Void)? = nil
     ) {
-        if TrackingManager.shared.shouldUseYandexAds {
-            Task { @MainActor in
-                guard TrackingManager.shared.isAdServingAllowed,
-                      TrackingManager.shared.isAdsSDKReady,
-                      TrackingManager.shared.shouldUseYandexAds else {
-                    onClose?()
+        enqueueShow(timeout: nil, onClose: onClose, onCompleted: onCompleted, onAdDismissed: onAdDismissed)
+    }
+
+    private nonisolated func enqueueShow(timeout: TimeInterval?, onClose: (() -> Void)?,
+                                         onCompleted: (() -> Void)?, onAdDismissed: (() -> Void)?) {
+        Task { @MainActor [self] in
+            if !AdDemand.shared.launchFinished, !AppOpenAdViewModel.shared.isShowingAd {
+                AppOpenAdViewModel.shared.endLaunchOpportunity()
+            }
+            let coordinator = FullscreenCoordinator.shared
+            let status = currentCacheStatus
+            let opportunity = coordinator.makeOpportunity(placement: placement, timeout: status == .missing ? timeout : nil) { [weak self] outcome in
+                self?.completeShow(outcome)
+                onClose?()
+                if case .dismissed = outcome {
+                    onCompleted?()
+                    onAdDismissed?()
+                }
+            }
+            guard opportunity.isPending else { return }
+            if let reason = AdFrequencyGovernor.shared.block(for: placement) {
+                coordinator.resolve(opportunity, .skipped(.policy(reason)))
+                return
+            }
+            guard isEligible else {
+                coordinator.resolve(opportunity, .skipped(.ineligible))
+                return
+            }
+            guard pendingReadyPresentation?.isPending != true else {
+                coordinator.resolve(opportunity, .skipped(.busy))
+                return
+            }
+            switch status {
+            case .fresh:
+                present(opportunity)
+            case .expired:
+                discardExpiredAd()
+                coordinator.resolve(opportunity, .skipped(.expired))
+                loadInterstitial(onDemand: true)
+            case .missing:
+                if TrackingManager.shared.shouldUseGoogleAds, !isLoading, !retryEligible {
+                    coordinator.resolve(opportunity, .skipped(.policy(.cooldownActive)))
+                    if AdDemand.shared.isArmed(placement) { loadInterstitial() }
                     return
                 }
-                guard !AdFlowEntitlement.shared.hasActiveSubscription else { onClose?(); return }
-                guard let root = UIApplication.shared.topViewController() else { onClose?(); return }
-                let slot: YandexFullscreenAdManager.Slot = adType == .normal ? .interstitial : .frequencyInterstitial
-                YandexFullscreenAdManager.shared.showInterstitial(slot: slot, from: root) { [weak self] in
-                    onClose?()
-                    onCompleted?()
-                    self?.loadInterstitial()
+                if let timeout, timeout > 0 {
+                    pendingReadyPresentation = opportunity
+                    loadAdForPendingPresentation(opportunity)
+                } else {
+                    coordinator.resolve(opportunity, .skipped(.unavailable))
+                    loadInterstitial(onDemand: true)
                 }
             }
+        }
+    }
+
+    private var yandexSlot: YandexFullscreenAdManager.Slot {
+        adType == .normal ? .interstitial : .frequencyInterstitial
+    }
+
+    private var selectedUnitID: String {
+        if TrackingManager.shared.shouldUseYandexAds {
+            return adType == .normal ? AdsId.shared.YANDEX_INTERSTITIAL_ID : AdsId.shared.YANDEX_FREQUENCY_INTERSTITIAL_ID
+        }
+        return adUnitId
+    }
+
+    private var isEligible: Bool {
+        TrackingManager.shared.isAdServingAllowed && TrackingManager.shared.isAdsSDKReady &&
+            !AdFlowEntitlement.shared.hasActiveSubscription && !selectedUnitID.isEmpty
+    }
+
+    private var currentCacheStatus: AdCacheStatus {
+        if TrackingManager.shared.shouldUseYandexAds {
+            return YandexFullscreenAdManager.shared.interstitialCacheStatus(slot: yandexSlot)
+        }
+        return cacheStatus(interstitial, lifetime: AdCacheLifetime.standard)
+    }
+
+    func discardExpiredAd() {
+        if TrackingManager.shared.shouldUseYandexAds {
+            YandexFullscreenAdManager.shared.discardExpiredInterstitial(slot: yandexSlot)
+        } else if currentCacheStatus == .expired {
+            AdDiagnostics.discard(interstitial, reason: .expiredTTL)
+            interstitial = nil
+        }
+    }
+
+    func refreshExpiredAd() {
+        if currentCacheStatus == .expired {
+            discardExpiredAd()
+            AdDemand.shared.warm(placement)
+        }
+    }
+
+    private func present(_ opportunity: FullscreenOpportunity) {
+        let coordinator = FullscreenCoordinator.shared
+        guard isEligible else {
+            coordinator.resolve(opportunity, .skipped(.ineligible))
             return
         }
-        Task { @MainActor in
-            guard TrackingManager.shared.isAdServingAllowed,
-                  TrackingManager.shared.isAdsSDKReady,
-                  TrackingManager.shared.shouldUseGoogleAds else {
-                onClose?()
+        if currentCacheStatus == .expired {
+            discardExpiredAd()
+            coordinator.resolve(opportunity, .skipped(.expired))
+            loadInterstitial()
+            return
+        }
+        if TrackingManager.shared.shouldUseYandexAds {
+            YandexFullscreenAdManager.shared.showInterstitial(slot: yandexSlot, opportunity: opportunity)
+        } else {
+            guard let ad = interstitial?.creative else {
+                coordinator.resolve(opportunity, .skipped(.unavailable))
                 return
             }
-            guard !AdFlowEntitlement.shared.hasActiveSubscription else {
-                onClose?()
-                return
-            }
-
-            guard !isShowingAd else {
-                print("⚠️ Already showing an ad (\(adType))")
-                onClose?()
-                return
-            }
-
-            guard let ad = interstitial else {
-                AdDiagnostics.event("Google", "show waiting format=Interstitial \(adType), reason=notLoaded")
-                loadInterstitial()
-                onClose?()
-                return
-            }
-
-            guard let root = UIApplication.shared.topViewController() else {
-                AdDiagnostics.event("Google", "show skipped format=Interstitial \(adType), reason=noTopViewController")
-                onClose?()
-                return
-            }
-
-            isShowingAd = true
-            adCloseCallback = onClose
-            adCompletedCallback = onCompleted
-            adDismissedCallback = onAdDismissed
-
-            var topVC = root
-            while let presented = topVC.presentedViewController {
-                topVC = presented
-            }
-
-            AdDiagnostics.event("Google", "show requested format=Interstitial \(adType)")
-            ad.present(from: topVC)
+            guard let presenter = coordinator.reserve(opportunity, creative: ad) else { return }
+            interstitial = nil
+            presentedInterstitial = ad
+            presentation = opportunity
+            ad.present(from: presenter)
         }
     }
 
-    @MainActor
-    private var isAdReadyForSelectedProvider: Bool {
+    private func loadAdForPendingPresentation(_ opportunity: FullscreenOpportunity) {
         if TrackingManager.shared.shouldUseYandexAds {
-            let slot: YandexFullscreenAdManager.Slot = adType == .normal ? .interstitial : .frequencyInterstitial
-            return YandexFullscreenAdManager.shared.hasLoadedInterstitial(slot: slot)
-        }
-        return interstitial != nil
-    }
-
-    @MainActor
-    private func loadAdForPendingPresentation() {
-        if TrackingManager.shared.shouldUseYandexAds {
-            let slot: YandexFullscreenAdManager.Slot = adType == .normal ? .interstitial : .frequencyInterstitial
-            let unitID = adType == .normal ? AdsId.shared.YANDEX_INTERSTITIAL_ID : AdsId.shared.YANDEX_FREQUENCY_INTERSTITIAL_ID
-            YandexFullscreenAdManager.shared.loadInterstitial(slot: slot, unitID: unitID) { [weak self] loaded in
-                guard loaded else { return }
-                self?.presentPendingAdWhenReadyIfPossible()
+            YandexFullscreenAdManager.shared.loadInterstitial(slot: yandexSlot, unitID: selectedUnitID) { [weak self, weak opportunity] loaded in
+                guard let opportunity, opportunity.isPending else { return }
+                if loaded {
+                    self?.presentPendingAdWhenReadyIfPossible()
+                } else {
+                    FullscreenCoordinator.shared.resolve(opportunity, .skipped(.unavailable))
+                }
             }
         } else {
-            loadInterstitialOnMainActor()
+            loadInterstitialOnMainActor(onDemand: true)
         }
     }
 
-    @MainActor
     private func presentPendingAdWhenReadyIfPossible() {
-        guard let pending = pendingReadyPresentation, isAdReadyForSelectedProvider else { return }
+        guard let pending = pendingReadyPresentation, pending.isPending else { return }
         pendingReadyPresentation = nil
-        readyPresentationTimeout?.cancel()
-        readyPresentationTimeout = nil
-        showAd(
-            onClose: pending.onClose,
-            onCompleted: pending.onCompleted,
-            onAdDismissed: pending.onAdDismissed
-        )
+        present(pending)
     }
 
-    @MainActor
+    private func completeShow(_ outcome: FullscreenOutcome) {
+        if pendingReadyPresentation?.isPending == false { pendingReadyPresentation = nil }
+        let finishedGooglePresentation = presentation?.isPending == false
+        if finishedGooglePresentation {
+            presentation = nil
+            presentedInterstitial = nil
+        }
+        switch outcome {
+        case .dismissed:
+            AdDemand.shared.warm(placement)
+        case .failed where finishedGooglePresentation || TrackingManager.shared.shouldUseYandexAds:
+            AdDemand.shared.warm(placement)
+        default: break
+        }
+    }
+
     func invalidateCachedAd() {
         loadGeneration += 1
         retryWorkItem?.cancel()
         retryWorkItem = nil
-        readyPresentationTimeout?.cancel()
-        readyPresentationTimeout = nil
+        AdDiagnostics.discard(interstitial, reason: .consentOrEntitlementChanged)
         interstitial = nil
         isLoading = false
         failureCount = 0
         nextLoadAllowedAt = nil
-        let pending = pendingReadyPresentation
-        pendingReadyPresentation = nil
-        pending?.onClose?()
+        if let pending = pendingReadyPresentation {
+            pendingReadyPresentation = nil
+            FullscreenCoordinator.shared.resolve(pending, .cancelled)
+        }
     }
 
     // MARK: - FullScreenContentDelegate
-    public func adWillPresentFullScreenContent(_ ad: FullScreenPresentingAd) {
+    public nonisolated func adWillPresentFullScreenContent(_ ad: FullScreenPresentingAd) {
+        AdDiagnostics.onMain { AdDiagnostics.presented(ad as AnyObject) }
         AdDiagnostics.event("Google", "will present format=Interstitial \(adType)")
     }
 
-    public func adDidRecordImpression(_ ad: FullScreenPresentingAd) {
+    public nonisolated func adDidRecordImpression(_ ad: FullScreenPresentingAd) {
+        AdDiagnostics.onMain { AdDiagnostics.confirmed(ad as AnyObject) }
         AdDiagnostics.event("Google", "impression format=Interstitial \(adType)")
     }
 
-    public func adDidRecordClick(_ ad: FullScreenPresentingAd) {
+    public nonisolated func adDidRecordClick(_ ad: FullScreenPresentingAd) {
         AdDiagnostics.event("Google", "click format=Interstitial \(adType)")
     }
 
-    public func ad(_ ad: FullScreenPresentingAd, didRecordPaidEventWith value: AdValue) {
+    public nonisolated func ad(_ ad: FullScreenPresentingAd, didRecordPaidEventWith value: AdValue) {
+        AdDiagnostics.onMain { AdDiagnostics.paid(ad as AnyObject, value: value) }
         AdDiagnostics.logPaidEvent(value, format: "Interstitial \(adType)")
     }
 
-    public func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
-        isShowingAd = false
-        interstitial = nil
-        adCloseCallback?()       // 👈 Always called when closed
-        adCompletedCallback?()   // ✅ Called only after full dismissal
-        adDismissedCallback?()
-        adCloseCallback = nil
-        adCompletedCallback = nil
-        adDismissedCallback = nil
-        AdDiagnostics.event("Google", "dismissed format=Interstitial \(adType)")
-        loadInterstitial()
+    public nonisolated func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
+        Task { @MainActor in
+            AdDiagnostics.event("Google", "dismissed format=Interstitial \(adType)")
+            finishPresentation(ad, outcome: .dismissed)
+        }
     }
 
-    public func ad(_ ad: FullScreenPresentingAd, didFailToPresentFullScreenContentWithError error: Error) {
-        isShowingAd = false
-        interstitial = nil
-        adCloseCallback?()
-        adCompletedCallback?()
-        adCloseCallback = nil
-        adCompletedCallback = nil
-        adDismissedCallback = nil
-        AdDiagnostics.error(provider: "Google", format: "Interstitial \(adType)", action: "presentation", error: error)
-        loadInterstitial()
+    public nonisolated func ad(_ ad: FullScreenPresentingAd, didFailToPresentFullScreenContentWithError error: Error) {
+        Task { @MainActor in
+            AdDiagnostics.error(provider: "Google", format: "Interstitial \(adType)", action: "presentation", error: error)
+            finishPresentation(ad, outcome: .failed(error))
+        }
+    }
+
+    private func finishPresentation(_ ad: FullScreenPresentingAd, outcome: FullscreenOutcome) {
+        guard (ad as AnyObject) === presentedInterstitial, let presentation else { return }
+        FullscreenCoordinator.shared.resolve(presentation, outcome)
     }
 }
 extension InterstitialAdViewModel {
     // MARK: - Convenience overload
-    public func showAd(_ onClose: @escaping () -> Void) {
+    public nonisolated func showAd(_ onClose: @escaping () -> Void) {
         showAd(onClose: onClose)
     }
 }

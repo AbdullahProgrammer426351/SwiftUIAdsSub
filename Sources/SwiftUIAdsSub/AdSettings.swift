@@ -18,6 +18,14 @@ public struct AdUnits {
     }
 }
 
+public enum AdAudienceTreatment: Sendable {
+    case generalAudience
+    case underAgeOfConsent
+    case childDirected
+
+    var isAgeRestricted: Bool { self != .generalAudience }
+}
+
 public struct AdSettings {
     public let google: AdUnits
     public let yandex: AdUnits?
@@ -25,21 +33,58 @@ public struct AdSettings {
     public let enableMetaMediation: Bool
     public let russianMarketUsesAdsInsteadOfSubscription: Bool
     public let remoteConfigSuffix: String?
+    public let audienceTreatment: AdAudienceTreatment
+    /// Whether the host's AdMob setup includes Meta as an ad source.
+    public let isMetaMediationConfigured: Bool
+    /// Impression caps and independent cooldowns for forced fullscreen and rewarded ads.
+    public let frequencyPolicy: AdFrequencyPolicy
+    public let telemetrySink: (@MainActor (AdTelemetryEvent) -> Void)?
 
     public init(google: AdUnits, yandex: AdUnits? = nil, enableYandex: Bool = true,
                 enableMetaMediation: Bool = true,
                 russianMarketUsesAdsInsteadOfSubscription: Bool = false,
                 remoteConfigSuffix: String? = nil) {
+        self.init(google: google, yandex: yandex, enableYandex: enableYandex,
+                  enableMetaMediation: enableMetaMediation,
+                  russianMarketUsesAdsInsteadOfSubscription: russianMarketUsesAdsInsteadOfSubscription,
+                  remoteConfigSuffix: remoteConfigSuffix, audienceTreatment: .generalAudience)
+    }
+
+    public init(google: AdUnits, yandex: AdUnits? = nil, enableYandex: Bool = true,
+                enableMetaMediation: Bool = true,
+                russianMarketUsesAdsInsteadOfSubscription: Bool = false,
+                remoteConfigSuffix: String? = nil,
+                audienceTreatment: AdAudienceTreatment,
+                isMetaMediationConfigured: Bool = false) {
+        self.init(google: google, yandex: yandex, enableYandex: enableYandex,
+                  enableMetaMediation: enableMetaMediation,
+                  russianMarketUsesAdsInsteadOfSubscription: russianMarketUsesAdsInsteadOfSubscription,
+                  remoteConfigSuffix: remoteConfigSuffix, audienceTreatment: audienceTreatment,
+                  isMetaMediationConfigured: isMetaMediationConfigured, frequencyPolicy: .init())
+    }
+
+    public init(google: AdUnits, yandex: AdUnits? = nil, enableYandex: Bool = true,
+                enableMetaMediation: Bool = true, russianMarketUsesAdsInsteadOfSubscription: Bool = false,
+                remoteConfigSuffix: String? = nil, audienceTreatment: AdAudienceTreatment = .generalAudience,
+                isMetaMediationConfigured: Bool = false, frequencyPolicy: AdFrequencyPolicy,
+                telemetrySink: (@MainActor (AdTelemetryEvent) -> Void)? = nil) {
         self.google = google
         self.yandex = yandex
         self.enableYandex = enableYandex
         self.enableMetaMediation = enableMetaMediation
         self.russianMarketUsesAdsInsteadOfSubscription = russianMarketUsesAdsInsteadOfSubscription
         self.remoteConfigSuffix = remoteConfigSuffix
+        self.audienceTreatment = audienceTreatment
+        self.isMetaMediationConfigured = isMetaMediationConfigured
+        self.frequencyPolicy = frequencyPolicy
+        self.telemetrySink = telemetrySink
     }
 
-    static var current = AdSettings(google: AdUnits())
+    @MainActor static var current = AdSettings(google: AdUnits())
 
+    var usesMetaMediation: Bool { enableMetaMediation && isMetaMediationConfigured }
+
+    @MainActor
     var canUseYandex: Bool {
         enableYandex && (yandex != nil || RegionDetectionManager.shared.debugProviderOverride() == .yandex)
     }
@@ -106,6 +151,7 @@ enum AdConfigurationLoader {
             value(key, default: true) ? unit.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         }
 
+        AdDiagnostics.configRevision += 1
         let ids = AdsId.shared
         ids.BANNER_ID = enabled("bannerAdStatus", google.banner)
         ids.NATIVE_ID = enabled("nativeAdStatus", google.native)

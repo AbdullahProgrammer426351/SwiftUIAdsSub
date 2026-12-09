@@ -4,6 +4,7 @@ import Foundation
 @MainActor
 enum AdCacheInvalidator {
     static func invalidateAll() {
+        AdDemand.shared.cancelScheduledWork()
         InterstitialAdViewModel.shared.invalidateCachedAd()
         InterstitialAdViewModel.f_shared.invalidateCachedAd()
         AppOpenAdViewModel.shared.invalidateCachedAd()

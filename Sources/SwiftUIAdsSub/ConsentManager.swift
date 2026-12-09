@@ -1,5 +1,4 @@
 #if os(iOS)
-import AppTrackingTransparency
 import Combine
 import Foundation
 import UIKit
@@ -20,53 +19,19 @@ final class ConsentManager: ObservableObject {
     ) {
         if alwaysShow { ConsentInformation.shared.reset() }
 
+        let provider = RegionDetectionManager.shared.provider
+        TrackingManager.shared.applyAudienceTreatment(for: provider)
         let parameters = RequestParameters()
-        parameters.isTaggedForUnderAgeOfConsent = false
+        parameters.isTaggedForUnderAgeOfConsent = AdSettings.current.audienceTreatment.isAgeRestricted
 
-
-        ConsentInformation.shared.requestConsentInfoUpdate(with: parameters) { [weak self] error in
-            guard let self else { return }
-
-            if let error {
-                print("❌ Consent info update failed: \(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.finishConsentFlow(completion: completion)
-                }
-                return
+        Task { @MainActor in
+            do {
+                try await ConsentInformation.shared.requestConsentInfoUpdate(with: parameters)
+                try await ConsentForm.loadAndPresentIfRequired(from: UIApplication.shared.topViewController())
+            } catch {
+                AdDiagnostics.error(provider: "UMP", format: "consent", action: "update or present", error: error)
             }
-
-            print("ℹ️ Consent Status = \(ConsentInformation.shared.consentStatus.rawValue)")
-            print("ℹ️ Form Status = \(ConsentInformation.shared.formStatus.rawValue)")
-
-            DispatchQueue.main.async {
-                ConsentForm.load { form, loadError in
-                    if let loadError {
-                        print("❌ Failed to load consent form: \(loadError.localizedDescription)")
-                        DispatchQueue.main.async {
-                            self.finishConsentFlow(completion: completion)
-                        }
-                        return
-                    }
-
-                    DispatchQueue.main.async {
-                        guard ConsentInformation.shared.formStatus == .available,
-                              let form,
-                              let rootViewController = UIApplication.rootViewController else {
-                            self.finishConsentFlow(completion: completion)
-                            return
-                        }
-
-                        form.present(from: rootViewController) { dismissError in
-                            DispatchQueue.main.async {
-                                if let dismissError {
-                                    print("❌ Failed to show consent form: \(dismissError.localizedDescription)")
-                                }
-                                self.finishConsentFlow(completion: completion)
-                            }
-                        }
-                    }
-                }
-            }
+            finishConsentFlow(completion: completion)
         }
     }
 
@@ -81,7 +46,7 @@ final class ConsentManager: ObservableObject {
 
         guard canRequestAds else {
             AdDiagnostics.event("Consent", "ad SDK initialization blocked: UMP does not permit ad requests")
-            TrackingManager.shared.updateConsentState(canRequestAds: false, allowsPersonalizedAds: false)
+            TrackingManager.shared.updateConsentState(canRequestAds: false, consentStatus: consentStatus)
             completion(false, false)
             return
         }
@@ -89,20 +54,11 @@ final class ConsentManager: ObservableObject {
         // UMP consent and ATT are separate. Request ATT after the UMP form
         // finishes so the two system presentations never compete.
         TrackingManager.shared.requestATT { _ in
-            let decision = AdPersonalizationResolver.resolve(
-                consentStatus: ConsentInformation.shared.consentStatus,
-                attStatus: TrackingManager.shared.attStatus
+            let canRequestAds = ConsentInformation.shared.canRequestAds
+            let personalized = TrackingManager.shared.updateConsentState(
+                canRequestAds: canRequestAds, consentStatus: ConsentInformation.shared.consentStatus
             )
-            let gdpr = decision.gdprApplies.map { $0 ? "true" : "false" } ?? "unknown"
-            AdDiagnostics.event(
-                "Consent",
-                "personalization personalized=\(decision.allowsPersonalizedAds), reason=\(decision.reason), gdprApplies=\(gdpr), attAuthorized=\(decision.attAuthorized), umpStatus=\(ConsentInformation.shared.consentStatus.rawValue), tcfString=\(decision.hasTCString), acString=\(decision.hasAdditionalConsentString), googlePurposes=\(decision.googlePurposesConsent), googleVendor=\(decision.googleVendorConsent), metaAC=\(decision.metaAdditionalConsent)"
-            )
-            TrackingManager.shared.updateConsentState(
-                canRequestAds: true,
-                allowsPersonalizedAds: decision.allowsPersonalizedAds
-            )
-            completion(true, decision.allowsPersonalizedAds)
+            completion(canRequestAds, personalized)
         }
     }
 
@@ -110,7 +66,7 @@ final class ConsentManager: ObservableObject {
         guard isPrivacyOptionsRequired else { return }
         Task { @MainActor in
             do {
-                try await ConsentForm.presentPrivacyOptionsForm(from: UIApplication.rootViewController)
+                try await ConsentForm.presentPrivacyOptionsForm(from: UIApplication.shared.topViewController())
             } catch {
                 print("❌ Failed to present privacy options: \(error.localizedDescription)")
             }
@@ -118,27 +74,13 @@ final class ConsentManager: ObservableObject {
             isPrivacyOptionsRequired = ConsentInformation.shared.privacyOptionsRequirementStatus == .required
             let canRequestAds = ConsentInformation.shared.canRequestAds
             let wasServingAllowed = TrackingManager.shared.isAdServingAllowed
-            let decision = AdPersonalizationResolver.resolve(
-                consentStatus: ConsentInformation.shared.consentStatus,
-                attStatus: TrackingManager.shared.attStatus
-            )
             TrackingManager.shared.updateConsentState(
-                canRequestAds: canRequestAds,
-                allowsPersonalizedAds: canRequestAds && decision.allowsPersonalizedAds
+                canRequestAds: canRequestAds, consentStatus: consentStatus
             )
             if canRequestAds && !wasServingAllowed {
                 NotificationCenter.default.post(name: .adsConsentDidBecomeAvailable, object: nil)
             }
         }
-    }
-}
-
-extension UIApplication {
-    static var rootViewController: UIViewController? {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.windows.first(where: { $0.isKeyWindow }) }
-            .first?
-            .rootViewController
     }
 }
 #endif

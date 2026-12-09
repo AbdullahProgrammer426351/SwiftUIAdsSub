@@ -4,7 +4,7 @@ import Swift
 import GoogleMobileAds
 
 struct AdRequestHelper {
-    static func createRequest() -> Request {
+    @MainActor static func createRequest() -> Request {
         let request = Request()
 
         if !TrackingManager.shared.isPersonalizedAdsAllowed {

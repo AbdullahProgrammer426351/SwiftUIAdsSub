@@ -11,6 +11,7 @@ import Foundation
 import Foundation
 import Combine
 
+@MainActor
 class AdsId : ObservableObject{
     static let shared = AdsId()
     @Published var BANNER_ID: String = ""

@@ -1,6 +1,7 @@
 import Combine
 import FirebaseCore
 import Foundation
+import UIKit
 
 @MainActor
 public final class Monetization {
@@ -11,6 +12,9 @@ public final class Monetization {
 
     public init(ads: AdSettings, productIDs: [String]) {
         AdSettings.current = ads
+        AdFrequencyGovernor.shared.policy = ads.frequencyPolicy
+        AdDiagnostics.telemetrySink = ads.telemetrySink
+        _ = AdDemand.shared
         subscriptions = SubscriptionStore(productIDs: productIDs)
         RegionDetectionManager.shared.selectProviderAtLaunch()
         entitlementObserver = subscriptions.$activeProductIDs.sink { ids in
@@ -18,6 +22,7 @@ public final class Monetization {
             guard AdFlowEntitlement.shared.hasActiveSubscription != hasSubscription else { return }
             AdFlowEntitlement.shared.hasActiveSubscription = hasSubscription
             if hasSubscription { AdCacheInvalidator.invalidateAll() }
+            else { AdDemand.shared.warmReachablePlacements() }
         }
     }
 
@@ -31,6 +36,7 @@ public final class Monetization {
     public func start() async {
         guard !didStart else { return }
         didStart = true
+        AdDemand.shared.beginLaunch()
         if FirebaseApp.app() == nil, Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil {
             FirebaseApp.configure()
         }
@@ -49,10 +55,83 @@ public final class Monetization {
 
     public func sceneDidBecomeActive() async {
         guard didStart else { return }
+        let scene = FullscreenCoordinator.unambiguousActiveWindow?.windowScene
+        let eligibleReturn = AdDemand.shared.consumeForeground(scene)
         await subscriptions.refreshEntitlements()
-        guard !subscriptions.hasActiveSubscription,
-              !AppOpenAdViewModel.shared.isShowingAd else { return }
-        FrequncyAppOpenAdManager.shared.showAdIfAvailable()
+        TrackingManager.shared.refreshATTOnActivation()
+        AppOpenAdViewModel.shared.discardExpiredAd()
+        InterstitialAdViewModel.shared.refreshExpiredAd()
+        InterstitialAdViewModel.f_shared.refreshExpiredAd()
+        RewardedAdManager.shared.refreshExpiredAd()
+        NativeAdPool.shared.pruneStaleStates()
+        if eligibleReturn, let scene,
+           FullscreenCoordinator.unambiguousActiveWindow?.windowScene === scene,
+           AdDemand.shared.launchFinished, !subscriptions.hasActiveSubscription {
+            FrequncyAppOpenAdManager.shared.showAdIfAvailable()
+        } else if AdDemand.shared.launchFinished {
+            AdDiagnostics.opportunityDiscarded(.frequencyAppOpen, reason: scene == nil ? .noActiveScene : .insufficientBackgroundTime)
+        }
+        AdDemand.shared.warmReachablePlacements()
+    }
+
+    /// Optional for hosts with custom scene lifecycle wiring. UIKit scene notifications are observed automatically.
+    public func sceneDidEnterBackground(_ scene: UIWindowScene) {
+        AdDemand.shared.noteBackground(scene)
+    }
+
+    /// Call when the host leaves its launch screen, including launches that omit a splash ad.
+    public func completeLaunch() { AppOpenAdViewModel.shared.endLaunchOpportunity() }
+
+    public func setInterstitialPlacementActive(_ active: Bool, frequency: Bool = false, placementID: String = "default") {
+        AdDemand.shared.setActive(active, placement: frequency ? .frequencyInterstitial : .interstitial, identifier: placementID)
+    }
+
+    public func prepareRewarded(placementID: String = "default") {
+        setRewardedPlacementActive(true, placementID: placementID)
+    }
+
+    public func setRewardedPlacementActive(_ active: Bool, placementID: String = "default") {
+        AdDemand.shared.setActive(active, placement: .rewarded, identifier: placementID)
+    }
+
+    public func setAdTelemetrySink(_ sink: (@MainActor (AdTelemetryEvent) -> Void)?) {
+        AdDiagnostics.telemetrySink = sink
+    }
+
+    public func debugStateSnapshot() -> AdDebugStateSnapshot {
+        let tracking = TrackingManager.shared
+        var ages = tracking.shouldUseYandexAds ? YandexFullscreenAdManager.shared.cacheAges : [:]
+        func put(_ placement: AdPlacement, _ age: TimeInterval?) {
+            if let age { ages[placement, default: []].append(age) }
+        }
+        put(.splashAppOpen, AppOpenAdViewModel.shared.cacheAge)
+        put(.frequencyAppOpen, FrequncyAppOpenAdManager.shared.cacheAge)
+        put(.interstitial, InterstitialAdViewModel.shared.cacheAge)
+        put(.frequencyInterstitial, InterstitialAdViewModel.f_shared.cacheAge)
+        put(.rewarded, tracking.shouldUseYandexAds ? YandexRewardedAds.shared.cacheAge : RewardedAdManager.shared.cacheAge)
+        ages[.native] = NativeAdPool.shared.cacheAges
+        let governor = AdFrequencyGovernor.shared
+        let fullscreen = AdPlacement.allCases.filter(\.isFullscreen)
+        let serving = tracking.isAdsSDKReady && tracking.isAdServingAllowed && !subscriptions.hasActiveSubscription
+        let retries: [AdPlacement: Bool] = [
+            .splashAppOpen: AppOpenAdViewModel.shared.retryEligible,
+            .frequencyAppOpen: FrequncyAppOpenAdManager.shared.retryEligible,
+            .interstitial: InterstitialAdViewModel.shared.retryEligible,
+            .frequencyInterstitial: InterstitialAdViewModel.f_shared.retryEligible,
+            .rewarded: tracking.shouldUseYandexAds ? YandexRewardedAds.shared.retryEligible : RewardedAdManager.shared.retryEligible
+        ]
+        return .init(cacheAges: ages, activeReservation: FullscreenCoordinator.shared.activePlacement,
+                     capCounters: Dictionary(uniqueKeysWithValues: fullscreen.map { ($0, governor.counts(for: $0)) }),
+                     retryEligible: Dictionary(uniqueKeysWithValues: fullscreen.map { placement in
+                        let armed = placement == .splashAppOpen ? AdDemand.shared.splashAllowed : AdDemand.shared.isArmed(placement)
+                        let lifetime = placement == .splashAppOpen || placement == .frequencyAppOpen
+                            ? AdCacheLifetime.appOpen : AdCacheLifetime.standard
+                        let hasFreshCache = ages[placement]?.contains { $0 < lifetime.adSeconds } == true
+                        return (placement, serving && armed && !hasFreshCache &&
+                                AdLoadPolicy.isConfigured(placement) && retries[placement] == true &&
+                                (!tracking.shouldUseYandexAds || YandexFullscreenAdManager.shared.retryEligible(placement)) &&
+                                governor.block(for: placement) == nil)
+                     }))
     }
 
     public func showRewardedAd(onReward: @escaping () -> Void) {
@@ -63,11 +142,10 @@ public final class Monetization {
 
     private func startAds() {
         TrackingManager.shared.startAds {
-            InterstitialAdViewModel.shared.loadInterstitial()
-            InterstitialAdViewModel.f_shared.loadInterstitial()
-            FrequncyAppOpenAdManager.shared.loadAd()
-            RewardedAdManager.shared.load()
             AppOpenAdViewModel.shared.configureAndLoad()
+            if AdDemand.shared.launchFinished {
+                Task { @MainActor in AdDemand.shared.warmReachablePlacements() }
+            }
         }
     }
 }

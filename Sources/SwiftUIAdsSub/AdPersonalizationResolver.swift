@@ -22,7 +22,9 @@ enum AdPersonalizationResolver {
 
     static func resolve(
         consentStatus: ConsentStatus,
-        attStatus: ATTrackingManager.AuthorizationStatus
+        attStatus: ATTrackingManager.AuthorizationStatus,
+        requiresMetaAdditionalConsent: Bool,
+        isAgeRestricted: Bool
     ) -> AdPersonalizationDecision {
         let defaults = UserDefaults.standard
         let gdprApplies = boolValue(forKey: "IABTCF_gdprApplies", defaults: defaults)
@@ -73,7 +75,9 @@ enum AdPersonalizationResolver {
         let attAuthorized = attStatus == .authorized
 
         let decision: (allowsPersonalizedAds: Bool, reason: String)
-        if !attAuthorized {
+        if isAgeRestricted {
+            decision = (false, "age_restricted")
+        } else if !attAuthorized {
             decision = (false, "att_not_authorized")
         } else if let gdprApplies {
             if gdprApplies {
@@ -82,7 +86,7 @@ enum AdPersonalizationResolver {
                     googlePurposesConsent: googlePurposesConsent,
                     googleVendorConsent: googleVendorConsent,
                     googleAdditionalPurposes: googleAdditionalPurposes,
-                    metaAdditionalConsent: metaAdditionalConsent
+                    hasRequiredMetaConsent: !requiresMetaAdditionalConsent || metaAdditionalConsent
                 )
             } else {
                 decision = (true, "gdpr_not_applicable")
@@ -97,7 +101,7 @@ enum AdPersonalizationResolver {
                     googlePurposesConsent: googlePurposesConsent,
                     googleVendorConsent: googleVendorConsent,
                     googleAdditionalPurposes: googleAdditionalPurposes,
-                    metaAdditionalConsent: metaAdditionalConsent
+                    hasRequiredMetaConsent: !requiresMetaAdditionalConsent || metaAdditionalConsent
                 )
             case .required, .unknown:
                 decision = (false, "ump_consent_required_or_unknown")
@@ -124,13 +128,13 @@ enum AdPersonalizationResolver {
         googlePurposesConsent: Bool,
         googleVendorConsent: Bool,
         googleAdditionalPurposes: Bool,
-        metaAdditionalConsent: Bool
+        hasRequiredMetaConsent: Bool
     ) -> (allowsPersonalizedAds: Bool, reason: String) {
         if !hasTCString { return (false, "gdpr_consent_missing") }
         if !googlePurposesConsent { return (false, "gdpr_google_purposes_incomplete") }
         if !googleVendorConsent { return (false, "gdpr_google_vendor_missing") }
         if !googleAdditionalPurposes { return (false, "gdpr_google_consent_or_li_incomplete") }
-        if !metaAdditionalConsent { return (false, "gdpr_meta_additional_consent_missing") }
+        if !hasRequiredMetaConsent { return (false, "gdpr_meta_additional_consent_missing") }
         return (true, "gdpr_personalized_consent_complete")
     }
 

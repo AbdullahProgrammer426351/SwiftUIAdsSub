@@ -2,15 +2,17 @@ import Foundation
 import GoogleMobileAds
 import UIKit
 
+@MainActor
 final class NativeAdPool: NSObject {
     static let shared = NativeAdPool()
 
+    @MainActor
     private final class UnitState {
         var isLoading = false
-        var waiters: [UUID: (GoogleMobileAds.NativeAd?) -> Void] = [:]
+        var waiters: [UUID: (CachedAd<GoogleMobileAds.NativeAd>?) -> Void] = [:]
         var loader: GoogleMobileAds.AdLoader?
-        var cachedAd: GoogleMobileAds.NativeAd?
-        var cachedAt: Date?
+        var trace: AdRequestTrace?
+        var cachedAd: CachedAd<GoogleMobileAds.NativeAd>?
         var failureCount = 0
         var nextLoadAllowedAt: Date?
         var retryWorkItem: DispatchWorkItem?
@@ -18,18 +20,20 @@ final class NativeAdPool: NSObject {
 
     private let maxCachedUnits = 2
     private let maxRetries = AdLoadPolicy.maxAutomaticRetries
-    private let cacheTTL: TimeInterval = 300
 
     private var states: [String: UnitState] = [:]
     private var cacheOrder: [String] = []
     private var loaderUnits: [ObjectIdentifier: String] = [:]
     private var tokenUnits: [UUID: String] = [:]
 
+    var cacheAges: [TimeInterval] { states.values.compactMap { $0.cachedAd?.age } }
+
     @discardableResult
     func request(
         adUnitID: String,
-        completion: @escaping (GoogleMobileAds.NativeAd?) -> Void
+        completion: @escaping (CachedAd<GoogleMobileAds.NativeAd>?) -> Void
     ) -> UUID {
+        pruneStaleStates()
         let token = UUID()
         let state = state(for: adUnitID)
 
@@ -73,34 +77,52 @@ final class NativeAdPool: NSObject {
         #endif
 
         if state.waiters.isEmpty {
-            state.retryWorkItem?.cancel()
-            state.retryWorkItem = nil
+            detachLoader(state)
+            pruneStaleStates()
         }
     }
 
-    func recycle(_ nativeAd: GoogleMobileAds.NativeAd, adUnitID: String) {
+    func recycle(_ nativeAd: CachedAd<GoogleMobileAds.NativeAd>, adUnitID: String) {
         cache(nativeAd, for: adUnitID)
     }
 
-    @MainActor
     func invalidateAll() {
         let completions = states.values.flatMap { Array($0.waiters.values) }
-        states.values.forEach {
-            $0.retryWorkItem?.cancel()
-            $0.retryWorkItem = nil
-            $0.waiters.removeAll()
-            $0.loader?.delegate = nil
-            $0.loader = nil
-            $0.isLoading = false
-            $0.cachedAd = nil
-            $0.cachedAt = nil
-            $0.failureCount = 0
-            $0.nextLoadAllowedAt = nil
+        for state in states.values {
+            AdDiagnostics.discard(state.cachedAd, reason: .consentOrEntitlementChanged)
+            detachLoader(state, reason: .consentOrEntitlementChanged)
         }
-        loaderUnits.removeAll()
+        states.removeAll()
         tokenUnits.removeAll()
         cacheOrder.removeAll()
         completions.forEach { $0(nil) }
+    }
+
+    private func detachLoader(_ state: UnitState, reason: AdTelemetryEvent.DiscardReason = .cancelled) {
+        state.trace?.discard(reason)
+        state.trace = nil
+        state.retryWorkItem?.cancel()
+        state.retryWorkItem = nil
+        if let loader = state.loader {
+            loaderUnits.removeValue(forKey: ObjectIdentifier(loader))
+            loader.delegate = nil
+        }
+        state.loader = nil
+        state.isLoading = false
+    }
+
+    func pruneStaleStates() {
+        for (unitID, state) in states {
+            if state.cachedAd?.isExpired(after: AdCacheLifetime.standard) == true {
+                AdDiagnostics.discard(state.cachedAd, reason: .expiredTTL)
+                state.cachedAd = nil
+                cacheOrder.removeAll { $0 == unitID }
+            }
+            if state.waiters.isEmpty, !state.isLoading, state.cachedAd == nil,
+               state.nextLoadAllowedAt.map({ $0 <= Date() }) ?? true {
+                states[unitID] = nil
+            }
+        }
     }
 
     private func state(for adUnitID: String) -> UnitState {
@@ -128,6 +150,7 @@ final class NativeAdPool: NSObject {
         guard TrackingManager.shared.isAdServingAllowed,
               TrackingManager.shared.isAdsSDKReady,
               TrackingManager.shared.shouldUseGoogleAds,
+              !AdFlowEntitlement.shared.hasActiveSubscription,
               !adUnitID.isEmpty else {
             #if DEBUG
             AdDiagnostics.event("Native", "load deferred unit=\(adUnitID), sdkOrProviderNotReady")
@@ -146,15 +169,14 @@ final class NativeAdPool: NSObject {
 
         let loader = GoogleMobileAds.AdLoader(
             adUnitID: adUnitID,
-            rootViewController: UIApplication.shared.connectedScenes
-                .compactMap { ($0 as? UIWindowScene)?.windows.first?.rootViewController }
-                .first,
+            rootViewController: FullscreenCoordinator.unambiguousActiveWindow?.rootViewController,
             adTypes: [.native],
             options: [options]
         )
         loader.delegate = self
         state.loader = loader
         loaderUnits[ObjectIdentifier(loader)] = adUnitID
+        state.trace = AdDiagnostics.begin(.native, provider: .google)
         loader.load(AdRequestHelper.createRequest())
     }
 
@@ -169,10 +191,13 @@ final class NativeAdPool: NSObject {
         state.retryWorkItem?.cancel()
         state.retryWorkItem = nil
 
+        AdDiagnostics.filled(state.trace, creative: nativeAd, response: nativeAd.responseInfo)
+        state.trace = nil
         AdDiagnostics.logLoaded(nativeAd.responseInfo, format: "Native")
 
+        let cachedAd = CachedAd(nativeAd)
         guard let (token, completion) = state.waiters.first else {
-            cache(nativeAd, for: adUnitID)
+            cache(cachedAd, for: adUnitID)
             return
         }
 
@@ -187,7 +212,7 @@ final class NativeAdPool: NSObject {
         #endif
 
         DispatchQueue.main.async {
-            completion(nativeAd)
+            completion(cachedAd)
         }
 
         if !state.waiters.isEmpty {
@@ -208,6 +233,8 @@ final class NativeAdPool: NSObject {
         state.nextLoadAllowedAt = Date().addingTimeInterval(delay)
         let shouldStop = AdLoadPolicy.isMetaRateLimited(error) || state.failureCount > maxRetries
 
+        state.trace?.loadFailed(error)
+        state.trace = nil
         AdDiagnostics.logFailure(error, format: "Native")
 
         guard !state.waiters.isEmpty else {
@@ -251,7 +278,7 @@ final class NativeAdPool: NSObject {
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let state = self.state(for: adUnitID)
+            guard let state = self.states[adUnitID] else { return }
             state.retryWorkItem = nil
             guard !state.waiters.isEmpty, !state.isLoading else { return }
             self.startLoad(adUnitID: adUnitID, state: state)
@@ -261,35 +288,34 @@ final class NativeAdPool: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(delay, 0), execute: workItem)
     }
 
-    private func takeCachedAd(for adUnitID: String, state: UnitState) -> GoogleMobileAds.NativeAd? {
+    private func takeCachedAd(for adUnitID: String, state: UnitState) -> CachedAd<GoogleMobileAds.NativeAd>? {
         guard let cachedAd = state.cachedAd else { return nil }
-
-        if let cachedAt = state.cachedAt, Date().timeIntervalSince(cachedAt) > cacheTTL {
-            state.cachedAd = nil
-            state.cachedAt = nil
-            cacheOrder.removeAll { $0 == adUnitID }
-            return nil
-        }
-
         state.cachedAd = nil
-        state.cachedAt = nil
         cacheOrder.removeAll { $0 == adUnitID }
-        return cachedAd
+        return cachedAd.isExpired(after: AdCacheLifetime.standard) ? nil : cachedAd
     }
 
-    private func cache(_ nativeAd: GoogleMobileAds.NativeAd, for adUnitID: String) {
+    private func cache(_ nativeAd: CachedAd<GoogleMobileAds.NativeAd>, for adUnitID: String) {
+        guard !nativeAd.isExpired(after: AdCacheLifetime.standard) else {
+            AdDiagnostics.discard(nativeAd, reason: .expiredTTL)
+            return
+        }
+        pruneStaleStates()
         let state = state(for: adUnitID)
-        guard state.cachedAd == nil else { return }
+        guard state.cachedAd == nil else {
+            AdDiagnostics.discard(nativeAd, reason: .superseded)
+            return
+        }
 
         state.cachedAd = nativeAd
-        state.cachedAt = Date()
         cacheOrder.removeAll { $0 == adUnitID }
         cacheOrder.append(adUnitID)
 
         while cacheOrder.count > maxCachedUnits {
             let evictedAdUnitID = cacheOrder.removeFirst()
+            AdDiagnostics.discard(states[evictedAdUnitID]?.cachedAd, reason: .superseded)
             states[evictedAdUnitID]?.cachedAd = nil
-            states[evictedAdUnitID]?.cachedAt = nil
+            pruneStaleStates()
         }
 
         #if DEBUG

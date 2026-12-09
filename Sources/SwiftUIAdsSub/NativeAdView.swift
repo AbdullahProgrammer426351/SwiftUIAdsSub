@@ -7,6 +7,7 @@ public struct NativeAdSwiftUIView: View {
     public init() {}
     @StateObject private var vm = NativeBoxViewModel()
     @StateObject private var subHandler = AdFlowEntitlement.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     public var body: some View {
         ZStack {
@@ -17,10 +18,10 @@ public struct NativeAdSwiftUIView: View {
                 .accessibilityHidden(true)
 
             Group {
-                if TrackingManager.shared.shouldUseYandexAds {
+                if TrackingManager.shared.shouldUseYandexAds, !subHandler.hasActiveSubscription {
                     YandexNativeAdSwiftUIView()
                 } else if vm.showView, !subHandler.hasActiveSubscription, let ad = vm.nativeAd {
-                    NativeAdCardWrapper(nativeAd: ad)
+                    NativeAdCardWrapper(nativeAd: ad, canBind: { vm.nativeAd === ad })
                         .frame(height: 380)
                         .frame(maxWidth: 500)
                         .listRowInsets(EdgeInsets())
@@ -29,47 +30,50 @@ public struct NativeAdSwiftUIView: View {
             }
         }
         .onAppear {
-            AdDiagnostics.event("Native", "host appeared provider=\(TrackingManager.shared.shouldUseYandexAds ? "Yandex" : "Google"), subscribed=\(subHandler.hasActiveSubscription)")
-            if subHandler.hasActiveSubscription {
-                vm.stopLoading()
-            } else {
-                vm.startLoading()
-            }
+            vm.setVisible(true, sceneActive: scenePhase == .active)
         }
-        .onDisappear {
-            vm.stopLoading()
-        }
-        .onChange(of: subHandler.hasActiveSubscription) { subscribed in
-            if subscribed {
-                vm.stopLoading()
-            } else {
-                vm.startLoading()
-            }
-        }
+        .onDisappear { vm.setVisible(false, sceneActive: false) }
+        .onChange(of: scenePhase) { vm.setSceneActive($0 == .active) }
+        .onChange(of: subHandler.hasActiveSubscription) { _ in vm.eligibilityChanged() }
     }
 }
 
 private struct YandexNativeAdSwiftUIView: View {
     @StateObject private var vm = YandexNativeBoxViewModel()
     @StateObject private var subHandler = AdFlowEntitlement.shared
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
-        Group {
+        ZStack {
+            Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
             if vm.showView, !subHandler.hasActiveSubscription, let ad = vm.nativeAd {
-                YandexNativeAdCardWrapper(nativeAd: ad)
+                YandexNativeAdCardWrapper(nativeAd: ad, canBind: { vm.nativeAd === ad })
                     .frame(height: 380)
                     .frame(maxWidth: 500)
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
             }
         }
+        .onAppear { vm.setVisible(true, sceneActive: scenePhase == .active) }
+        .onDisappear { vm.setVisible(false, sceneActive: false) }
+        .onChange(of: scenePhase) { vm.setSceneActive($0 == .active) }
     }
 }
 
+@MainActor
 final class YandexNativeBoxViewModel: NSObject, ObservableObject, YandexMobileAds.NativeAdDelegate {
     @Published var showView = false
     @Published var isLoading = true
-    @Published var nativeAd: (any YandexMobileAds.NativeAd)?
+    @Published private var cachedAd: CachedAd<any YandexMobileAds.NativeAd>?
+    var nativeAd: (any YandexMobileAds.NativeAd)? {
+        guard canUsePlacement, adUnitID == AdsId.shared.YANDEX_NATIVE_ID, let cachedAd, !cachedAd.isExpired(after: AdCacheLifetime.standard) else { return nil }
+        return cachedAd.creative
+    }
+    private var isVisible = false
+    @Published private var sceneActive = false
+    private var canUsePlacement: Bool { isVisible && sceneActive && !AdFlowEntitlement.shared.hasActiveSubscription }
     private var loader: YandexMobileAds.NativeAdLoader?
+    private var trace: AdRequestTrace?
     private var adUnitID = AdsId.shared.YANDEX_NATIVE_ID
     private var isRequestInFlight = false
     private var requestGeneration = 0
@@ -99,7 +103,6 @@ final class YandexNativeBoxViewModel: NSObject, ObservableObject, YandexMobileAd
                 self.startIfPossible()
             }
             .store(in: &cancellables)
-        DispatchQueue.main.async { [weak self] in self?.startIfPossible() }
     }
 
     deinit {
@@ -113,18 +116,27 @@ final class YandexNativeBoxViewModel: NSObject, ObservableObject, YandexMobileAd
     @objc private func consentDidChange() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if !TrackingManager.shared.isAdServingAllowed {
-                self.invalidateLoadedAd()
-            } else {
-                self.startIfPossible()
-            }
+            self.invalidateLoadedAd(reason: .consentOrEntitlementChanged)
+            self.startIfPossible()
         }
     }
 
+    func setVisible(_ visible: Bool, sceneActive: Bool) {
+        isVisible = visible
+        self.sceneActive = sceneActive
+        if visible { startIfPossible() } else { invalidateLoadedAd() }
+    }
+
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        if active { startIfPossible() }
+    }
+
     private func startIfPossible() {
-        guard TrackingManager.shared.isAdServingAllowed,
+        guard canUsePlacement, TrackingManager.shared.isAdServingAllowed,
               TrackingManager.shared.isAdsSDKReady,
-              TrackingManager.shared.shouldUseYandexAds else {
+              TrackingManager.shared.shouldUseYandexAds,
+              !AdFlowEntitlement.shared.hasActiveSubscription else {
             AdDiagnostics.event(
                 "Yandex",
                 "native load deferred servingAllowed=\(TrackingManager.shared.isAdServingAllowed), sdkReady=\(TrackingManager.shared.isAdsSDKReady), selected=\(TrackingManager.shared.shouldUseYandexAds)"
@@ -139,7 +151,8 @@ final class YandexNativeBoxViewModel: NSObject, ObservableObject, YandexMobileAd
             return
         }
 
-        guard nativeAd == nil, !isRequestInFlight else {
+        if cachedAd?.isExpired(after: AdCacheLifetime.standard) == true { invalidateLoadedAd(reason: .expiredTTL) }
+        guard cachedAd == nil, !isRequestInFlight else {
             isLoading = isRequestInFlight
             return
         }
@@ -148,60 +161,80 @@ final class YandexNativeBoxViewModel: NSObject, ObservableObject, YandexMobileAd
         requestGeneration += 1
         let generation = requestGeneration
         let requestedAdUnitID = adUnitID
+        let privacyRevision = TrackingManager.shared.privacyRevision
         AdDiagnostics.request(provider: "Yandex", format: "native", idMode: requestedAdUnitID.hasPrefix("demo-") ? "demo" : "production")
         let loader = YandexMobileAds.NativeAdLoader()
         self.loader = loader
+        self.trace = AdDiagnostics.begin(.native, provider: .yandex)
         loader.loadAd(
             with: YandexMobileAds.AdRequest(adUnitID: requestedAdUnitID),
             options: YandexMobileAds.NativeAdOptions(shouldLoadImagesAutomatically: true)
         ) { [weak self] ad, error in
             guard let self else { return }
             DispatchQueue.main.async {
-                guard generation == self.requestGeneration else { return }
+                guard generation == self.requestGeneration,
+                      privacyRevision == TrackingManager.shared.privacyRevision else { return }
                 self.loader = nil
+                let trace = self.trace
+                self.trace = nil
                 self.isRequestInFlight = false
                 self.isLoading = false
                 if let error {
+                    trace?.loadFailed(error)
                     AdDiagnostics.error(provider: "Yandex", format: "native", action: "load", error: error)
                     return
                 }
-                guard TrackingManager.shared.isAdServingAllowed,
+                guard self.canUsePlacement, TrackingManager.shared.isAdServingAllowed,
                       TrackingManager.shared.isAdsSDKReady,
                       TrackingManager.shared.shouldUseYandexAds,
-                      self.adUnitID == requestedAdUnitID,
-                      let ad else { return }
+                      !AdFlowEntitlement.shared.hasActiveSubscription,
+                      self.adUnitID == requestedAdUnitID, AdsId.shared.YANDEX_NATIVE_ID == requestedAdUnitID,
+                      let ad else { trace?.discard(.unavailable); return }
+                AdDiagnostics.filled(trace, creative: ad as AnyObject)
                 ad.delegate = self
-                self.nativeAd = ad
+                self.cachedAd = CachedAd(ad)
                 self.showView = true
                 AdDiagnostics.event("Yandex", "loaded format=native")
             }
         }
     }
 
-    private func invalidateLoadedAd() {
+    private func invalidateLoadedAd(reason: AdTelemetryEvent.DiscardReason = .superseded) {
+        trace?.discard(reason)
+        trace = nil
+        AdDiagnostics.discard(cachedAd, reason: reason)
         requestGeneration += 1
         loader = nil
         isRequestInFlight = false
-        nativeAd = nil
+        cachedAd?.creative.delegate = nil
+        cachedAd = nil
         showView = false
         isLoading = false
     }
     func nativeAdDidClick(_ ad: any YandexMobileAds.NativeAd) {}
-    func nativeAd(_ ad: any YandexMobileAds.NativeAd, didTrackImpression impressionData: (any YandexMobileAds.ImpressionData)?) {}
+    func nativeAd(_ ad: any YandexMobileAds.NativeAd, didTrackImpression impressionData: (any YandexMobileAds.ImpressionData)?) {
+        AdDiagnostics.yandexImpression(ad as AnyObject, data: impressionData)
+    }
 }
 
 struct YandexNativeAdCardWrapper: UIViewRepresentable {
     let nativeAd: any YandexMobileAds.NativeAd
+    let canBind: () -> Bool
     var isCompact = false
 
     func makeUIView(context: Context) -> YandexNativeAdCardView {
         let view = YandexNativeAdCardView(isCompact: isCompact)
-        view.bind(nativeAd)
+        updateUIView(view, context: context)
         return view
     }
 
     func updateUIView(_ uiView: YandexNativeAdCardView, context: Context) {
-        uiView.bind(nativeAd)
+        guard canBind() else {
+            uiView.isHidden = true
+            return
+        }
+        AdDiagnostics.requestShow(AdDiagnostics.trace(for: nativeAd as AnyObject))
+        if uiView.bind(nativeAd) { AdDiagnostics.presented(nativeAd as AnyObject) }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: YandexNativeAdCardView, context: Context) -> CGSize? {
@@ -227,6 +260,7 @@ final class YandexNativeAdCardView: YandexMobileAds.NativeAdView {
     private let rating = YandexNativeRatingView()
     private let isCompact: Bool
     private var attemptedAd: (any YandexMobileAds.NativeAd)?
+    private var didBindCreative = false
     private var hasVideo = false
     private var compactMediaHeight: NSLayoutConstraint?
 
@@ -242,9 +276,13 @@ final class YandexNativeAdCardView: YandexMobileAds.NativeAdView {
         setup()
     }
 
-    func bind(_ nativeAd: any YandexMobileAds.NativeAd) {
-        guard attemptedAd !== nativeAd else { return }
+    func bind(_ nativeAd: any YandexMobileAds.NativeAd) -> Bool {
+        guard attemptedAd !== nativeAd else {
+            isHidden = !didBindCreative
+            return didBindCreative
+        }
         attemptedAd = nativeAd
+        didBindCreative = false
         let format = isCompact ? "compact native" : "native"
 
         do {
@@ -252,13 +290,16 @@ final class YandexNativeAdCardView: YandexMobileAds.NativeAdView {
             if isCompact {
                 configureCompactVisibility(using: nativeAd.adAssets())
             }
+            didBindCreative = true
             isHidden = false
             setNeedsLayout()
             AdDiagnostics.event("Yandex", "\(format) assets bound")
         } catch {
             isHidden = true
             AdDiagnostics.error(provider: "Yandex", format: format, action: "bind", error: error)
+            AdDiagnostics.trace(for: nativeAd as AnyObject)?.discard(.presentationFailed)
         }
+        return didBindCreative
     }
 
     func compactSize(fitting width: CGFloat) -> CGSize {
@@ -502,17 +543,25 @@ private final class YandexNativeRatingView: UIView, YandexMobileAds.Rating {
         }
     }
 }
+@MainActor
 class NativeBoxViewModel: NSObject, ObservableObject {
     @Published var showView = false
     @Published var isLoading = true
-    @Published var nativeAd: GoogleMobileAds.NativeAd?
+    @Published private var cachedAd: CachedAd<GoogleMobileAds.NativeAd>?
+    var nativeAd: GoogleMobileAds.NativeAd? {
+        guard isActive, !AdFlowEntitlement.shared.hasActiveSubscription,
+              !usesRemoteConfigAdUnit || adId == AdsId.shared.NATIVE_ID,
+              let cachedAd, !cachedAd.isExpired(after: AdCacheLifetime.standard) else { return nil }
+        return cachedAd.creative
+    }
 
     private var adId: String
     private let usesRemoteConfigAdUnit: Bool
     private var requestToken: UUID?
     private var requestGeneration = 0
-    private var isActive = false
-    private var cleanupWorkItem: DispatchWorkItem?
+    private var isVisible = false
+    @Published private var sceneActive = false
+    private var isActive: Bool { isVisible && sceneActive }
     private var cancellables = Set<AnyCancellable>()
 
     override convenience init() {
@@ -545,21 +594,38 @@ class NativeBoxViewModel: NSObject, ObservableObject {
     deinit {
         NotificationCenter.default.removeObserver(self)
         if let requestToken {
-            NativeAdPool.shared.cancel(token: requestToken)
+            Task { @MainActor in NativeAdPool.shared.cancel(token: requestToken) }
         }
     }
 
-    func startLoading() {
-        isActive = true
-        cleanupWorkItem?.cancel()
-        cleanupWorkItem = nil
-        startIfPossible()
+    func setVisible(_ visible: Bool, sceneActive: Bool) {
+        isVisible = visible
+        self.sceneActive = sceneActive
+        if visible {
+            startIfPossible()
+        } else {
+            clearPlacement()
+        }
     }
 
-    func stopLoading() {
-        isActive = false
+    func setSceneActive(_ active: Bool) {
+        sceneActive = active
+        if active { startIfPossible() }
+    }
+
+    func eligibilityChanged() {
+        if AdFlowEntitlement.shared.hasActiveSubscription { clearPlacement(reason: .consentOrEntitlementChanged) }
+        else { startIfPossible() }
+    }
+
+    private func clearPlacement(reason: AdTelemetryEvent.DiscardReason = .superseded) {
+        AdDiagnostics.discard(cachedAd, reason: reason)
         cancelPendingRequest()
-        scheduleCleanup()
+        cachedAd?.creative.delegate = nil
+        cachedAd = nil
+        showView = false
+        isLoading = false
+        NativeAdPool.shared.pruneStaleStates()
     }
 
     private func observeAdUnitID() {
@@ -574,8 +640,8 @@ class NativeBoxViewModel: NSObject, ObservableObject {
 
     private func handleAdUnitIDChange(_ newAdId: String) {
         guard adId != newAdId else { return }
+        clearPlacement()
         adId = newAdId
-        cancelPendingRequest()
         startIfPossible()
     }
 
@@ -588,14 +654,8 @@ class NativeBoxViewModel: NSObject, ObservableObject {
     @objc private func handleConsentStateDidChange() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if !TrackingManager.shared.isAdServingAllowed {
-                self.cancelPendingRequest()
-                self.nativeAd = nil
-                self.showView = false
-                self.isLoading = false
-            } else {
-                self.startIfPossible()
-            }
+            self.clearPlacement(reason: .consentOrEntitlementChanged)
+            self.startIfPossible()
         }
     }
 
@@ -604,7 +664,8 @@ class NativeBoxViewModel: NSObject, ObservableObject {
 
         guard TrackingManager.shared.isAdServingAllowed,
               TrackingManager.shared.isAdsSDKReady,
-              TrackingManager.shared.shouldUseGoogleAds else {
+              TrackingManager.shared.shouldUseGoogleAds,
+              !AdFlowEntitlement.shared.hasActiveSubscription else {
             AdDiagnostics.event(
                 "Google",
                 "native load deferred servingAllowed=\(TrackingManager.shared.isAdServingAllowed), sdkReady=\(TrackingManager.shared.isAdsSDKReady), selected=\(TrackingManager.shared.shouldUseGoogleAds)"
@@ -619,7 +680,8 @@ class NativeBoxViewModel: NSObject, ObservableObject {
             return
         }
 
-        if nativeAd != nil {
+        if cachedAd?.isExpired(after: AdCacheLifetime.standard) == true { clearPlacement(reason: .expiredTTL) }
+        if cachedAd != nil {
             showView = true
             isLoading = false
             return
@@ -630,34 +692,39 @@ class NativeBoxViewModel: NSObject, ObservableObject {
         requestGeneration += 1
         let generation = requestGeneration
         let requestedAdUnitID = adId
+        let privacyRevision = TrackingManager.shared.privacyRevision
         isLoading = true
         requestToken = NativeAdPool.shared.request(adUnitID: requestedAdUnitID) { [weak self] ad in
             guard let self else { return }
+            guard privacyRevision == TrackingManager.shared.privacyRevision,
+                  !AdFlowEntitlement.shared.hasActiveSubscription else { return }
 
             guard generation == self.requestGeneration else {
-                if let ad {
+                if let ad, self.adId == requestedAdUnitID, self.isVisible {
                     NativeAdPool.shared.recycle(ad, adUnitID: requestedAdUnitID)
                 }
                 return
             }
 
             self.requestToken = nil
+            self.isLoading = false
 
-            guard self.isActive, self.adId == requestedAdUnitID else {
+            guard self.isActive, self.adId == requestedAdUnitID,
+                  !self.usesRemoteConfigAdUnit || AdsId.shared.NATIVE_ID == requestedAdUnitID else {
                 if let ad {
                     NativeAdPool.shared.recycle(ad, adUnitID: requestedAdUnitID)
                 }
                 return
             }
 
-            guard let ad else {
+            guard let ad, !ad.isExpired(after: AdCacheLifetime.standard) else {
                 self.showView = false
                 self.isLoading = false
                 return
             }
 
-            ad.delegate = self
-            self.nativeAd = ad
+            ad.creative.delegate = self
+            self.cachedAd = ad
             self.showView = true
             self.isLoading = false
         }
@@ -670,22 +737,13 @@ class NativeBoxViewModel: NSObject, ObservableObject {
         NativeAdPool.shared.cancel(token: requestToken)
     }
 
-    private func scheduleCleanup() {
-        cleanupWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self, !self.isActive else { return }
-            self.nativeAd = nil
-            self.showView = false
-            self.isLoading = false
-        }
-        cleanupWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: workItem)
-    }
+
 }
 
 
 extension NativeBoxViewModel: GoogleMobileAds.NativeAdDelegate {
     func nativeAdDidRecordImpression(_ nativeAd: GoogleMobileAds.NativeAd) {
+        AdDiagnostics.confirmed(nativeAd)
         AdDiagnostics.event("Google", "impression format=Native")
     }
 
@@ -694,6 +752,7 @@ extension NativeBoxViewModel: GoogleMobileAds.NativeAdDelegate {
     }
 
     func nativeAd(_ nativeAd: GoogleMobileAds.NativeAd, didRecordPaidEventWith value: AdValue) {
+        AdDiagnostics.paid(nativeAd, value: value)
         AdDiagnostics.logPaidEvent(value, format: "Native")
     }
 
@@ -713,20 +772,30 @@ extension NativeBoxViewModel: GoogleMobileAds.NativeAdDelegate {
 // MARK: - SwiftUI → UIKit bridge
 struct NativeAdCardWrapper: UIViewRepresentable {
     let nativeAd: GoogleMobileAds.NativeAd
+    let canBind: () -> Bool
 
     func makeUIView(context: Context) -> NativeAdCardUIKitView {
         let view = NativeAdCardUIKitView()
-        view.configure(with: nativeAd)
+        updateUIView(view, context: context)
         return view
     }
 
+    static func dismantleUIView(_ uiView: NativeAdCardUIKitView, coordinator: ()) {
+        uiView.nativeAd = nil
+    }
+
     func updateUIView(_ uiView: NativeAdCardUIKitView, context: Context) {
+        guard canBind() else { uiView.nativeAd = nil; return }
+        guard uiView.nativeAd !== nativeAd else { return }
+        AdDiagnostics.requestShow(AdDiagnostics.trace(for: nativeAd))
         uiView.configure(with: nativeAd)
+        AdDiagnostics.presented(nativeAd)
     }
 }
 
 // MARK: - Native Ad View (UIKit)
 class NativeAdCardUIKitView: GoogleMobileAds.NativeAdView {
+    private let attributionLabel = UILabel()
     let headlineLabel = UILabel()
     let advertiserLabel = UILabel()
     let bodyLabel = UILabel()
@@ -763,6 +832,17 @@ class NativeAdCardUIKitView: GoogleMobileAds.NativeAdView {
         self.layer.shadowOpacity = 0.1
         self.layer.shadowRadius = 6
         self.layer.shadowOffset = CGSize(width: 0, height: 3)
+
+        attributionLabel.translatesAutoresizingMaskIntoConstraints = false
+        attributionLabel.text = String(localized: "Ad", bundle: .module, comment: "Native advertisement attribution")
+        attributionLabel.font = .preferredFont(forTextStyle: .caption1)
+        attributionLabel.adjustsFontForContentSizeCategory = true
+        attributionLabel.textColor = .label
+        attributionLabel.backgroundColor = .secondarySystemBackground
+        attributionLabel.textAlignment = .center
+        attributionLabel.layer.cornerRadius = 4
+        attributionLabel.clipsToBounds = true
+        addSubview(attributionLabel)
 
         // Icon
         iconImageView.translatesAutoresizingMaskIntoConstraints = false
@@ -864,8 +944,17 @@ class NativeAdCardUIKitView: GoogleMobileAds.NativeAdView {
 
         self.addSubview(mainStack)
 
+        // Keep the header clear for Google's top-right AdChoices overlay.
+        let preferredTop = mainStack.topAnchor.constraint(equalTo: topAnchor, constant: 40)
+        preferredTop.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: self.topAnchor, constant: 12),
+            attributionLabel.leftAnchor.constraint(equalTo: leftAnchor, constant: 12),
+            attributionLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            attributionLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 28),
+            attributionLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
+            attributionLabel.rightAnchor.constraint(lessThanOrEqualTo: centerXAnchor),
+            preferredTop,
+            mainStack.topAnchor.constraint(greaterThanOrEqualTo: attributionLabel.bottomAnchor, constant: 8),
             mainStack.leadingAnchor.constraint(equalTo: self.leadingAnchor, constant: 12),
             mainStack.trailingAnchor.constraint(equalTo: self.trailingAnchor, constant: -12),
             mainStack.bottomAnchor.constraint(equalTo: self.bottomAnchor, constant: -12)
@@ -878,9 +967,13 @@ class NativeAdCardUIKitView: GoogleMobileAds.NativeAdView {
         self.iconView = iconImageView
         self.callToActionView = callToActionButton
         self.mediaView = adMediaView
+        for assetView in [headlineLabel, advertiserLabel, bodyLabel, iconImageView, callToActionButton, adMediaView] as [UIView] {
+            assetView.isUserInteractionEnabled = false
+        }
     }
 
     func configure(with ad: GoogleMobileAds.NativeAd) {
+        nativeAd = nil
         // Headline
         headlineLabel.text = ad.headline
         self.headlineView = headlineLabel
@@ -912,7 +1005,7 @@ class NativeAdCardUIKitView: GoogleMobileAds.NativeAdView {
         if ad.mediaContent.hasVideoContent {
             adMediaView.isHidden = false
             fallbackImageView.isHidden = true
-        } else if let image = ad.mediaContent.mainImage {
+        } else if ad.mediaContent.mainImage != nil {
             adMediaView.isHidden = false
             fallbackImageView.isHidden = true
             // Or use fallbackImageView if you prefer:

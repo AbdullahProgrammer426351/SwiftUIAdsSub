@@ -1,345 +1,263 @@
 import Foundation
 import GoogleMobileAds
 import UIKit
-import SwiftUI
 import Combine
+
+@MainActor
 public final class AppOpenAdViewModel: NSObject, ObservableObject, FullScreenContentDelegate {
-    private var appOpenAd: AppOpenAd?
-    // Keep the ad alive for the whole presentation; otherwise the full-screen
-    // delegate can be released before dismissal and the close callback is lost.
-    private var presentedAppOpenAd: AppOpenAd?
-    private var adCloseCallback: (() -> Void)?
-    private var adDismissedCallback: (() -> Void)?
-    private var pendingShowCallback: (() -> Void)?
-    private var pendingAdDismissedCallback: (() -> Void)?
-    private var pendingShowTimeout: DispatchWorkItem?
-    private var isLoadingAd = false
+    private enum LoadState: Equatable { case idle, loading, ready, finished }
+
+    var retryEligible: Bool { loadState == .idle }
+    var cacheAge: TimeInterval? { appOpenAd?.age }
+    private var loadState = LoadState.idle
     private var loadGeneration = 0
     private var hasResolvedAdConfiguration = false
+    private var appOpenAd: CachedAd<AppOpenAd>?
+    private var presentedAppOpenAd: AppOpenAd?
+    private var presentation: FullscreenOpportunity?
+    private var pendingShow: FullscreenOpportunity?
+    private var loadingTrace: AdRequestTrace?
     @Published private(set) var isShowingAd = false
 
-    public static let shared = AppOpenAdViewModel()
+    public nonisolated static let shared = AppOpenAdViewModel()
 
+    public nonisolated override init() {
+        super.init()
+    }
 
-    // MARK: - Load
     func configureAndLoad() {
-        Task { @MainActor in
-            hasResolvedAdConfiguration = true
-            loadAdIfNeededOnMainActor()
-        }
+        hasResolvedAdConfiguration = true
+        loadAdIfNeededOnMainActor()
     }
 
     func markAdUnavailableForCurrentLaunch() {
-        Task { @MainActor in
-            hasResolvedAdConfiguration = true
-            finishPendingShowWithoutAd()
-        }
+        hasResolvedAdConfiguration = true
+        finishLaunch()
     }
 
-    public func loadAdIfNeeded() {
+    public nonisolated func loadAdIfNeeded() {
         Task { @MainActor in
             loadAdIfNeededOnMainActor()
         }
     }
 
-    @MainActor
     private func loadAdIfNeededOnMainActor() {
-        if TrackingManager.shared.shouldUseYandexAds {
-            YandexFullscreenAdManager.shared.loadAppOpen(
-                slot: .splashAppOpen,
-                unitID: AdsId.shared.YANDEX_APP_OPEN_ID
-            ) { [weak self] loaded in
-                guard loaded else { return }
-                self?.presentPendingAdIfPossible()
+        switch loadState {
+        case .loading, .finished: return
+        case .ready:
+            presentPendingAdIfPossible()
+            return
+        case .idle: break
+        }
+
+        let tracking = TrackingManager.shared
+        guard tracking.isAdServingAllowed, tracking.isAdsSDKReady else {
+            if hasResolvedAdConfiguration { finishLaunch() }
+            return
+        }
+        let useYandex = tracking.shouldUseYandexAds
+        let unitID = useYandex ? AdsId.shared.YANDEX_APP_OPEN_ID : AdsId.shared.APP_OPEN_ID
+        guard !unitID.isEmpty, !AdFlowEntitlement.shared.hasActiveSubscription else {
+            finishLaunch()
+            return
+        }
+
+        guard AdDemand.shared.splashAllowed else {
+            finishLaunch(.skipped(.splashTimeout))
+            return
+        }
+        if let reason = AdFrequencyGovernor.shared.block(for: .splashAppOpen) {
+            AdDiagnostics.opportunityDiscarded(.splashAppOpen, reason: reason)
+            finishLaunch(.skipped(.policy(reason)))
+            return
+        }
+
+        loadState = .loading
+        loadGeneration += 1
+        let generation = loadGeneration
+
+        if useYandex {
+            YandexFullscreenAdManager.shared.loadAppOpen(slot: .splashAppOpen, unitID: unitID) { [weak self] loaded in
+                guard let self, self.loadGeneration == generation else { return }
+                guard loaded else { self.finishLaunch(); return }
+                self.loadState = .ready
+                self.presentPendingAdIfPossible()
             }
             return
         }
-        guard TrackingManager.shared.isAdServingAllowed,
-              TrackingManager.shared.isAdsSDKReady,
-              TrackingManager.shared.shouldUseGoogleAds else {
-            if hasResolvedAdConfiguration {
-                finishPendingShowWithoutAd()
-            }
-            return
-        }
-        guard !AdsId.shared.APP_OPEN_ID.isEmpty else {
-            print("🚫 AppOpenAd disabled via Remote Config")
-            finishPendingShowWithoutAd()
-            return
-        }
-        guard !isLoadingAd else { return }
 
         Task { @MainActor in
-            guard !AdFlowEntitlement.shared.hasActiveSubscription else {
-                print("🚫 Skipping AppOpenAd (user subscribed)")
-                finishPendingShowWithoutAd()
+            guard loadGeneration == generation, AdDemand.shared.splashAllowed else { return }
+            if let reason = AdFrequencyGovernor.shared.block(for: .splashAppOpen) {
+                finishLaunch(.skipped(.policy(reason)))
                 return
             }
-
-            if appOpenAd != nil {
-                print("ℹ️ AppOpenAd already loaded, skipping load")
-                presentPendingAdIfPossible()
-                return
-            }
-
-            isLoadingAd = true
-            loadGeneration += 1
-            let generation = loadGeneration
+            let trace = AdDiagnostics.begin(.splashAppOpen, provider: .google)
+            loadingTrace = trace
             do {
                 let request = AdRequestHelper.createRequest()
-                AdDiagnostics.googleRequest(format: "AppOpen", adUnitID: AdsId.shared.APP_OPEN_ID)
-
-                let ad = try await AppOpenAd.load(
-                    with: AdsId.shared.APP_OPEN_ID,
-                    request: request
-                )
-
-                guard self.loadGeneration == generation else { return }
-                guard TrackingManager.shared.isAdServingAllowed,
-                      TrackingManager.shared.isAdsSDKReady,
-                      TrackingManager.shared.shouldUseGoogleAds else {
-                    self.isLoadingAd = false
-                    self.finishPendingShowWithoutAd()
-                    return
-                }
-                self.appOpenAd = ad
-                self.appOpenAd?.fullScreenContentDelegate = self
-                self.isLoadingAd = false
-                print("✅ App Open Ad loaded successfully")
+                AdDiagnostics.googleRequest(format: "AppOpen", adUnitID: unitID)
+                let ad = try await AppOpenAd.load(with: unitID, request: request)
+                guard loadGeneration == generation else { trace?.discard(.superseded); return }
+                loadingTrace = nil
+                AdDiagnostics.filled(trace, creative: ad, response: ad.responseInfo)
+                appOpenAd = CachedAd(ad)
+                ad.fullScreenContentDelegate = self
+                loadState = .ready
                 AdDiagnostics.logLoaded(ad.responseInfo, format: "AppOpen")
-                self.presentPendingAdIfPossible()
-
+                presentPendingAdIfPossible()
             } catch {
-                guard self.loadGeneration == generation else { return }
-                self.isLoadingAd = false
+                guard loadGeneration == generation else { return }
+                loadingTrace = nil
+                trace?.loadFailed(error)
                 AdDiagnostics.logFailure(error, format: "AppOpen")
-                self.retryInitialAdLoadIfPending()
+                finishLaunch(.failed(error))
             }
         }
     }
 
-    // MARK: - Show
-    public func showAdIfAvailable(
+    public nonisolated func showAdIfAvailable(
         onClose: (() -> Void)? = nil,
         onAdDismissed: (() -> Void)? = nil
     ) {
-        Task { @MainActor in
-            guard TrackingManager.shared.isAdServingAllowed,
-                  TrackingManager.shared.isAdsSDKReady else {
-                if hasResolvedAdConfiguration {
-                    AdDiagnostics.event("AppOpen", "launch skipped reason=adsNotReady")
-                    onClose?()
-                } else {
-                    AdDiagnostics.event("AppOpen", "launch waiting reason=initializationOrConfiguration")
-                    waitForInitialAdLoad(onClose: onClose, onAdDismissed: onAdDismissed)
-                }
-                return
-            }
-            guard !AdFlowEntitlement.shared.hasActiveSubscription else {
+        Task { @MainActor [self] in
+            let coordinator = FullscreenCoordinator.shared
+            let opportunity = coordinator.makeOpportunity(placement: .splashAppOpen, timeout: loadState == .ready ? nil : 4) { [weak self] outcome in
+                self?.completeShow(outcome)
                 onClose?()
+                if case .dismissed = outcome { onAdDismissed?() }
+            }
+            guard opportunity.isPending else {
+                if pendingShow == nil, presentation == nil { finishLaunch() }
                 return
             }
-
-            if TrackingManager.shared.shouldUseYandexAds {
-                showYandexAdIfAvailable(onClose: onClose)
+            guard loadState != .finished, pendingShow?.isPending != true,
+                  !AdFlowEntitlement.shared.hasActiveSubscription else {
+                coordinator.resolve(opportunity, .skipped(.ineligible))
                 return
             }
-
-            guard TrackingManager.shared.shouldUseGoogleAds else {
-                AdDiagnostics.event("AppOpen", "launch skipped reason=noSelectedProvider")
-                onClose?()
-                return
-            }
-
-            guard !isShowingAd else {
-                AdDiagnostics.event("Google", "show skipped format=AppOpen, reason=alreadyShowing")
-                onClose?()
-                return
-            }
-
-            guard let root = UIApplication.shared.topViewController() else {
-                AdDiagnostics.event("Google", "show skipped format=AppOpen, reason=noTopViewController")
-                onClose?()
-                return
-            }
-
-            guard let ad = appOpenAd else {
-                AdDiagnostics.event("Google", "show waiting format=AppOpen, reason=notLoaded")
-                waitForInitialAdLoad(onClose: onClose, onAdDismissed: onAdDismissed)
-                if hasResolvedAdConfiguration {
-                    loadAdIfNeededOnMainActor()
-                }
-                return
-            }
-
-            AdDiagnostics.event("Google", "show requested format=AppOpen")
-            present(ad, from: root, onClose: onClose, onAdDismissed: onAdDismissed)
+            pendingShow = opportunity
+            loadAdIfNeededOnMainActor()
         }
     }
 
-    @MainActor
-    private func waitForInitialAdLoad(onClose: (() -> Void)?, onAdDismissed: (() -> Void)?) {
-        pendingShowCallback = onClose
-        pendingAdDismissedCallback = onAdDismissed
-        pendingShowTimeout?.cancel()
-
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self, !self.isShowingAd else { return }
-            print("⚠️ Timed out waiting for AppOpenAd; continuing launch")
-            self.finishPendingShowWithoutAd()
+    private func completeShow(_ outcome: FullscreenOutcome) {
+        if pendingShow?.isPending == false {
+            pendingShow = nil
+            finishLaunch(outcome)
         }
-        pendingShowTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
-    }
-
-    @MainActor
-    private func showYandexAdIfAvailable(onClose: (() -> Void)?) {
-        guard let root = UIApplication.shared.topViewController() else {
-            AdDiagnostics.event("AppOpen", "launch skipped provider=Yandex, reason=noTopViewController")
-            onClose?()
-            return
-        }
-
-        if YandexFullscreenAdManager.shared.hasLoadedAppOpen(slot: .splashAppOpen) {
-            AdDiagnostics.event("Yandex", "show requested format=splashAppOpen")
-            YandexFullscreenAdManager.shared.showAppOpen(slot: .splashAppOpen, from: root) { onClose?() }
-            return
-        }
-
-        AdDiagnostics.event("Yandex", "show waiting format=splashAppOpen, reason=notLoaded")
-        waitForInitialAdLoad(onClose: onClose, onAdDismissed: nil)
-        YandexFullscreenAdManager.shared.loadAppOpen(
-            slot: .splashAppOpen,
-            unitID: AdsId.shared.YANDEX_APP_OPEN_ID
-        ) { [weak self] loaded in
-            guard loaded else { return }
-            self?.presentPendingAdIfPossible()
+        if presentation?.isPending == false {
+            presentation = nil
+            presentedAppOpenAd = nil
+            isShowingAd = false
+            AdDemand.shared.finishLaunch()
         }
     }
 
-    @MainActor
+    func discardExpiredAd() {
+        guard loadState == .ready else { return }
+        let status = TrackingManager.shared.shouldUseYandexAds
+            ? YandexFullscreenAdManager.shared.appOpenCacheStatus(slot: .splashAppOpen)
+            : cacheStatus(appOpenAd, lifetime: AdCacheLifetime.appOpen)
+        if status == .expired { finishLaunch(.skipped(.expired)) }
+    }
+
     private func presentPendingAdIfPossible() {
-        guard TrackingManager.shared.isAdServingAllowed,
-              TrackingManager.shared.isAdsSDKReady,
-              (pendingShowCallback != nil || pendingAdDismissedCallback != nil),
-              let root = UIApplication.shared.topViewController() else { return }
-
-        if TrackingManager.shared.shouldUseYandexAds {
-            guard YandexFullscreenAdManager.shared.hasLoadedAppOpen(slot: .splashAppOpen) else { return }
-            let callback = pendingShowCallback
-            pendingShowCallback = nil
-            pendingAdDismissedCallback = nil
-            pendingShowTimeout?.cancel()
-            pendingShowTimeout = nil
-            AdDiagnostics.event("Yandex", "show requested format=splashAppOpen")
-            YandexFullscreenAdManager.shared.showAppOpen(slot: .splashAppOpen, from: root) { callback?() }
+        discardExpiredAd()
+        guard loadState == .ready, let pendingShow, pendingShow.isPending else { return }
+        guard AdDemand.shared.splashAllowed, TrackingManager.shared.isAdServingAllowed,
+              !AdFlowEntitlement.shared.hasActiveSubscription else {
+            finishLaunch(.skipped(.ineligible))
             return
         }
 
-        guard let ad = appOpenAd else { return }
-
-        let callback = pendingShowCallback
-        pendingShowCallback = nil
-        let dismissedCallback = pendingAdDismissedCallback
-        pendingAdDismissedCallback = nil
-        pendingShowTimeout?.cancel()
-        pendingShowTimeout = nil
-        present(ad, from: root, onClose: callback, onAdDismissed: dismissedCallback)
-    }
-
-    @MainActor
-    func invalidateCachedAd() {
-        loadGeneration += 1
-        appOpenAd = nil
-        presentedAppOpenAd = nil
-        isLoadingAd = false
-        finishPendingShowWithoutAd()
-    }
-
-    @MainActor
-    private func retryInitialAdLoadIfPending() {
-        guard pendingShowCallback != nil else { return }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
-            guard let self, self.pendingShowCallback != nil else { return }
-            print("🔁 Retrying AppOpenAd while launch is waiting")
-            self.loadAdIfNeededOnMainActor()
-        }
-    }
-
-    @MainActor
-    private func present(
-        _ ad: AppOpenAd,
-        from root: UIViewController,
-        onClose: (() -> Void)?,
-        onAdDismissed: (() -> Void)?
-    ) {
+        self.pendingShow = nil
+        loadState = .finished
+        presentation = pendingShow
         isShowingAd = true
-        adCloseCallback = onClose
-        adDismissedCallback = onAdDismissed
-
-        var topVC = root
-        while let presented = topVC.presentedViewController {
-            topVC = presented
+        if TrackingManager.shared.shouldUseYandexAds {
+            if !YandexFullscreenAdManager.shared.showAppOpen(slot: .splashAppOpen, opportunity: pendingShow) {
+                YandexFullscreenAdManager.shared.discardAppOpen(slot: .splashAppOpen)
+            }
+        } else if let ad = appOpenAd?.creative {
+            appOpenAd = nil
+            guard let presenter = FullscreenCoordinator.shared.reserve(pendingShow, creative: ad) else { return }
+            presentedAppOpenAd = ad
+            ad.present(from: presenter)
+        } else {
+            FullscreenCoordinator.shared.resolve(pendingShow, .skipped(.unavailable))
         }
+    }
 
+    func invalidateCachedAd() {
+        guard loadState == .loading || loadState == .ready ||
+                (pendingShow != nil && AdFlowEntitlement.shared.hasActiveSubscription) else { return }
+        finishLaunch(.skipped(.ineligible))
+    }
+
+    func endLaunchOpportunity(_ outcome: FullscreenOutcome = .cancelled) {
+        if !isShowingAd { finishLaunch(outcome) }
+    }
+
+    private func finishLaunch(_ outcome: FullscreenOutcome = .skipped(.unavailable)) {
+        guard loadState != .finished else { return }
+        loadGeneration += 1
+        loadState = .finished
+        let reason = outcome.telemetryDiscardReason(for: .splashAppOpen) ?? .cancelled
+        loadingTrace?.discard(reason)
+        loadingTrace = nil
+        AdDiagnostics.discard(appOpenAd, reason: reason)
         appOpenAd = nil
-        presentedAppOpenAd = ad
-        ad.present(from: topVC)
+        let opportunity = pendingShow
+        pendingShow = nil
+        if TrackingManager.shared.shouldUseYandexAds {
+            YandexFullscreenAdManager.shared.discardAppOpen(slot: .splashAppOpen, reason: reason)
+        }
+        AdDemand.shared.finishLaunch()
+        if let opportunity { FullscreenCoordinator.shared.resolve(opportunity, outcome) }
     }
 
-    @MainActor
-    private func finishPendingShowWithoutAd() {
-        pendingShowTimeout?.cancel()
-        pendingShowTimeout = nil
-        let callback = pendingShowCallback
-        pendingShowCallback = nil
-        pendingAdDismissedCallback = nil
-        callback?()
+    private func finishPresentation(_ ad: FullScreenPresentingAd, outcome: FullscreenOutcome) {
+        guard (ad as AnyObject) === presentedAppOpenAd, let presentation else { return }
+        FullscreenCoordinator.shared.resolve(presentation, outcome)
     }
 
-    // MARK: - FullScreenContentDelegate
-    public func adWillPresentFullScreenContent(_ ad: FullScreenPresentingAd) {
+    public nonisolated func adWillPresentFullScreenContent(_ ad: FullScreenPresentingAd) {
+        AdDiagnostics.onMain { AdDiagnostics.presented(ad as AnyObject) }
         AdDiagnostics.event("Google", "will present format=AppOpen")
     }
 
-    public func adDidRecordImpression(_ ad: FullScreenPresentingAd) {
+    public nonisolated func adDidRecordImpression(_ ad: FullScreenPresentingAd) {
+        AdDiagnostics.onMain { AdDiagnostics.confirmed(ad as AnyObject) }
         AdDiagnostics.event("Google", "impression format=AppOpen")
     }
 
-    public func adDidRecordClick(_ ad: FullScreenPresentingAd) {
+    public nonisolated func adDidRecordClick(_ ad: FullScreenPresentingAd) {
         AdDiagnostics.event("Google", "click format=AppOpen")
     }
 
-    public func ad(_ ad: FullScreenPresentingAd, didRecordPaidEventWith value: AdValue) {
+    public nonisolated func ad(_ ad: FullScreenPresentingAd, didRecordPaidEventWith value: AdValue) {
+        AdDiagnostics.onMain { AdDiagnostics.paid(ad as AnyObject, value: value) }
         AdDiagnostics.logPaidEvent(value, format: "AppOpen")
     }
 
-    public func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
-        isShowingAd = false
-        presentedAppOpenAd = nil
-        adCloseCallback?()
-        adCloseCallback = nil
-        adDismissedCallback?()
-        adDismissedCallback = nil
-        AdDiagnostics.event("Google", "dismissed format=AppOpen")
-        loadAdIfNeeded()
+    public nonisolated func adDidDismissFullScreenContent(_ ad: FullScreenPresentingAd) {
+        Task { @MainActor in
+            AdDiagnostics.event("Google", "dismissed format=AppOpen")
+            finishPresentation(ad, outcome: .dismissed)
+        }
     }
 
-    public func ad(_ ad: FullScreenPresentingAd, didFailToPresentFullScreenContentWithError error: Error) {
-        isShowingAd = false
-        presentedAppOpenAd = nil
-        adCloseCallback?()
-        adCloseCallback = nil
-        adDismissedCallback = nil
-        AdDiagnostics.error(provider: "Google", format: "AppOpen", action: "presentation", error: error)
-        loadAdIfNeeded()
+    public nonisolated func ad(_ ad: FullScreenPresentingAd, didFailToPresentFullScreenContentWithError error: Error) {
+        Task { @MainActor in
+            AdDiagnostics.error(provider: "Google", format: "AppOpen", action: "presentation", error: error)
+            finishPresentation(ad, outcome: .failed(error))
+        }
     }
 }
 
 extension AppOpenAdViewModel {
-    // Preserve the original trailing-closure API as an `onClose` callback.
-    public func showAdIfAvailable(_ onClose: @escaping () -> Void) {
+    public nonisolated func showAdIfAvailable(_ onClose: @escaping () -> Void) {
         showAdIfAvailable(onClose: onClose)
     }
 }
