@@ -10,6 +10,7 @@ final class AdDemand: NSObject {
     private var launchTimer: Task<Void, Never>?
     private var launchDeadline: ContinuousClock.Instant?
     private(set) var launchFinished = false
+    private(set) var isReadyForSplashPresentation = false
 
     private override init() {
         super.init()
@@ -26,6 +27,26 @@ final class AdDemand: NSObject {
             do { try await ContinuousClock().sleep(until: deadline) } catch { return }
             AppOpenAdViewModel.shared.endLaunchOpportunity(.skipped(.splashTimeout))
         }
+    }
+
+    /// Starts the bounded splash window only after consent/ATT and SDK initialization finish.
+    func markSplashReady() {
+        guard !launchFinished, !isReadyForSplashPresentation else { return }
+        isReadyForSplashPresentation = true
+        beginLaunch()
+    }
+
+    func waitUntilSplashReady(timeout: TimeInterval) async -> Bool {
+        if isReadyForSplashPresentation { return true }
+        if launchFinished { return false }
+        let duration = timeout.isFinite ? max(0, timeout) : 8
+        let deadline = ContinuousClock.now.advanced(by: .seconds(duration))
+        while !isReadyForSplashPresentation {
+            if launchFinished { return false }
+            if ContinuousClock.now >= deadline { return false }
+            do { try await ContinuousClock().sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return true
     }
 
     var splashAllowed: Bool {
@@ -101,10 +122,21 @@ final class AdDemand: NSObject {
         scheduled.removeAll()
     }
 
-    func noteBackground(_ scene: UIWindowScene?) {
-        guard let scene, scene.activationState == .background else { return }
+    @discardableResult
+    func noteBackground(_ scene: UIWindowScene?) -> Bool {
+        guard let scene, scene.activationState == .background else { return false }
         let id = scene.session.persistentIdentifier
-        if backgroundAt[id] == nil { backgroundAt[id] = .now }
+        guard backgroundAt[id] == nil else { return false }
+        backgroundAt[id] = .now
+        prewarmForegroundAppOpenIfEligible()
+        return true
+    }
+
+    private func prewarmForegroundAppOpenIfEligible() {
+        guard launchFinished,
+              !AdFlowEntitlement.shared.hasActiveSubscription,
+              AdFrequencyGovernor.shared.block(for: .frequencyAppOpen) == nil else { return }
+        warm(.frequencyAppOpen)
     }
 
     func consumeForeground(_ scene: UIWindowScene?) -> Bool {
@@ -115,7 +147,7 @@ final class AdDemand: NSObject {
 
     @objc private func backgrounded(_ notification: Notification) {
         guard let scene = notification.object as? UIWindowScene else { return }
-        backgroundAt[scene.session.persistentIdentifier] = .now
+        noteBackground(scene)
     }
 
     @objc private func disconnected(_ notification: Notification) {

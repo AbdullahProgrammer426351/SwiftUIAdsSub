@@ -121,6 +121,13 @@ public final class AppOpenAdViewModel: NSObject, ObservableObject, FullScreenCon
         onAdDismissed: (() -> Void)? = nil
     ) {
         Task { @MainActor [self] in
+            let ready = await AdDemand.shared.waitUntilSplashReady(timeout: 8)
+            guard ready, AdDemand.shared.splashAllowed,
+                  !AdFlowEntitlement.shared.hasActiveSubscription else {
+                if pendingShow == nil, presentation == nil { finishLaunch() }
+                onClose?()
+                return
+            }
             let coordinator = FullscreenCoordinator.shared
             let opportunity = coordinator.makeOpportunity(placement: .splashAppOpen, timeout: loadState == .ready ? nil : 4) { [weak self] outcome in
                 self?.completeShow(outcome)

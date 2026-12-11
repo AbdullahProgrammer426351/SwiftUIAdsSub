@@ -2,11 +2,17 @@ import SwiftUI
 import GoogleMobileAds
 import YandexMobileAds
 
+public enum BannerSizeMode: Equatable, Sendable {
+    case largeAdaptive
+    case inlineAdaptive(maxHeight: CGFloat)
+}
+
 private struct BannerKey: Equatable {
     let provider: RegionDetectionManager.AdProvider
     let unitID: String
     let width: CGFloat
     let privacyRevision: UInt64
+    let sizeMode: BannerSizeMode
 }
 
 private struct BannerPlacement: UIViewRepresentable {
@@ -45,7 +51,7 @@ private final class BannerHostView: UIView, BannerViewDelegate, YandexMobileAds.
         if self.key != key {
             clearBanner()
             self.key = key
-            let height = key.provider == .yandex ? 50 : largeAnchoredAdaptiveBanner(width: key.width).size.height
+            let height = key.provider == .yandex ? 50 : googleAdSize(for: key).size.height
             notify(height: height)
         }
         self.onLoad = onLoad
@@ -121,6 +127,15 @@ private final class BannerHostView: UIView, BannerViewDelegate, YandexMobileAds.
         }
     }
 
+    private func googleAdSize(for key: BannerKey) -> AdSize {
+        switch key.sizeMode {
+        case .largeAdaptive:
+            return largeAnchoredAdaptiveBanner(width: key.width)
+        case .inlineAdaptive(let maxHeight):
+            return inlineAdaptiveBanner(width: key.width, maxHeight: maxHeight)
+        }
+    }
+
     private func installBanner(for key: BannerKey) {
         let view: UIView
         if key.provider == .yandex {
@@ -129,7 +144,7 @@ private final class BannerHostView: UIView, BannerViewDelegate, YandexMobileAds.
             view = yandex
         } else {
             guard let root = window?.rootViewController, root.viewIfLoaded?.window === window else { return }
-            let google = BannerView(adSize: largeAnchoredAdaptiveBanner(width: key.width))
+            let google = BannerView(adSize: googleAdSize(for: key))
             google.adUnitID = key.unitID
             google.rootViewController = root
             google.delegate = self
@@ -286,14 +301,21 @@ public struct BannerAd: View {
     @State private var privacyRevision: UInt64 = 0
     @State private var bannerHeight: CGFloat = 1
     private let refreshPolicy: RefreshPolicy
+    private let sizeMode: BannerSizeMode
     private let onLoadStateChange: (Bool) -> Void
 
     public init(onLoadStateChange: @escaping (Bool) -> Void = { _ in }) {
-        self.init(refreshPolicy: .sdkManaged, onLoadStateChange: onLoadStateChange)
+        self.init(refreshPolicy: .sdkManaged, sizeMode: .largeAdaptive, onLoadStateChange: onLoadStateChange)
     }
 
-    public init(refreshPolicy: RefreshPolicy, onLoadStateChange: @escaping (Bool) -> Void = { _ in }) {
+    public init(sizeMode: BannerSizeMode, onLoadStateChange: @escaping (Bool) -> Void = { _ in }) {
+        self.init(refreshPolicy: .sdkManaged, sizeMode: sizeMode, onLoadStateChange: onLoadStateChange)
+    }
+
+    public init(refreshPolicy: RefreshPolicy, sizeMode: BannerSizeMode = .largeAdaptive,
+                onLoadStateChange: @escaping (Bool) -> Void = { _ in }) {
         self.refreshPolicy = refreshPolicy
+        self.sizeMode = sizeMode
         self.onLoadStateChange = onLoadStateChange
     }
 
@@ -308,7 +330,8 @@ public struct BannerAd: View {
                     let width = geometry.size.width.rounded(.down)
                     if width.isFinite, width > 0 {
                         BannerPlacement(
-                            key: BannerKey(provider: provider, unitID: unitID, width: width, privacyRevision: privacyRevision),
+                            key: BannerKey(provider: provider, unitID: unitID, width: width,
+                                           privacyRevision: privacyRevision, sizeMode: sizeMode),
                             isVisible: isVisible && scenePhase == .active,
                             refreshPolicy: refreshPolicy,
                             onLoad: onLoadStateChange,

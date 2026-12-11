@@ -112,6 +112,61 @@ enum AdConfigurationLoader {
         "appOpenAdStatus", "frequency_appOpenAdStatus", "rewardedAdStatus"
     ]
 
+    private enum CapOverride: Equatable {
+        case absent
+        case unlimited
+        case capped(Int)
+    }
+
+    private static let capKeys: [(AdPlacement, String, String)] = [
+        (.splashAppOpen, "splashAppOpen_sessionCap", "splashAppOpen_24hCap"),
+        (.frequencyAppOpen, "frequencyAppOpen_sessionCap", "frequencyAppOpen_24hCap"),
+        (.interstitial, "interstitial_sessionCap", "interstitial_24hCap"),
+        (.frequencyInterstitial, "frequencyInterstitial_sessionCap", "frequencyInterstitial_24hCap")
+    ]
+
+    private static func applyFrequencyPolicyOverrides(number: (String) -> Double?) {
+        func capOverride(_ key: String) -> CapOverride {
+            guard let value = number(key), value.isFinite else { return .absent }
+            if value < 0 { return .unlimited }
+            if value >= Double(Int.max) { return .capped(Int.max) }
+            return .capped(Int(value))
+        }
+
+        func resolved(_ override: CapOverride, current: Int?) -> Int? {
+            switch override {
+            case .absent: return current
+            case .unlimited: return nil
+            case .capped(let value): return value
+            }
+        }
+
+        func intervalOverride(_ key: String, current: TimeInterval) -> TimeInterval {
+            guard let value = number(key), value.isFinite, value >= 0 else { return current }
+            return value
+        }
+
+        let current = AdFrequencyGovernor.shared.policy
+        var caps = current.caps
+        for (placement, sessionKey, dayKey) in capKeys {
+            let sessionOverride = capOverride(sessionKey)
+            let dayOverride = capOverride(dayKey)
+            guard sessionOverride != .absent || dayOverride != .absent else { continue }
+            let existing = caps[placement]
+            let session = resolved(sessionOverride, current: existing?.perSession)
+            let day = resolved(dayOverride, current: existing?.per24Hours)
+            caps[placement] = session == nil && day == nil ? nil : .init(perSession: session, per24Hours: day)
+        }
+
+        AdFrequencyGovernor.shared.policy = AdFrequencyPolicy(
+            caps: caps,
+            fullscreenMinimumInterval: intervalOverride("fullscreenMinimumInterval", current: current.fullscreenMinimumInterval),
+            foregroundMinimumBackgroundDuration: intervalOverride("foregroundMinimumBackgroundDuration", current: current.foregroundMinimumBackgroundDuration),
+            splashOpportunityDuration: current.splashOpportunityDuration,
+            rewardedCooldownInterval: intervalOverride("rewardedCooldownInterval", current: current.rewardedCooldownInterval)
+        )
+    }
+
     static func load() async {
         let settings = AdSettings.current
         let remote: RemoteConfig?
@@ -138,6 +193,17 @@ enum AdConfigurationLoader {
             guard let remote, let suffix = settings.remoteConfigSuffix else { return fallback }
             return remote["\(key)_\(suffix)"].boolValue
         }
+
+        func remoteNumber(_ key: String) -> Double? {
+            guard let remote, let suffix = settings.remoteConfigSuffix else { return nil }
+            let remoteValue = remote["\(key)_\(suffix)"]
+            guard remoteValue.source == .remote else { return nil }
+            let text = remoteValue.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return Double(text)
+        }
+
+        applyFrequencyPolicyOverrides(number: remoteNumber)
 
         var google = settings.google
         var yandex = settings.yandex ?? AdUnits()

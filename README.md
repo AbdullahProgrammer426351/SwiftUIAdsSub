@@ -46,13 +46,13 @@ Ad formats default to enabled when the corresponding placement ID is supplied. D
 
 ### Banner refresh
 
-`BannerAd()` uses the SDK and dashboard refresh policy. If automatic refresh is disabled for the placement, use `BannerAd(refreshPolicy: .retryOnFailure)` to allow two retries while visible. Google banners use the large anchored adaptive size. Place them where the host layout can accommodate the SDK's returned height.
+`BannerAd()` uses the SDK and dashboard refresh policy. If automatic refresh is disabled for the placement, use `BannerAd(refreshPolicy: .retryOnFailure)` to allow two retries while visible. Google banners use the large anchored adaptive size by default. For compact placements, use `BannerAd(sizeMode: .inlineAdaptive(maxHeight: 60))`; the large adaptive mode remains the default.
 
 Fullscreen calls use the single active key window. In multi-window use, a call with more than one active key window safely skips presentation. A delayed fullscreen request is tied to the screen that was visible when the call began.
 
 ### Demand-driven fullscreen ads
 
-`start()` opens a short splash opportunity. Call `completeLaunch()` when your app leaves its launch screen. With no explicit call, the opportunity ends after its configured deadline or when the splash placement resolves. Foreground App Open warms after launch. Keep calling `sceneDidBecomeActive()` from the host's activation hook. The library records background entry from UIKit and consumes each sufficiently long background interval once per scene.
+`start()` resolves configuration and consent, then opens the splash opportunity once consent/ATT and SDK initialization finish. Call `completeLaunch()` when your app leaves its launch screen. With no explicit call, the opportunity ends after its configured deadline or when the splash placement resolves. If the launch UI must wait before requesting the splash, call `waitUntilConsentAndSDKReady(timeout:)` first. Foreground App Open warms after launch. Keep calling `sceneDidBecomeActive()` from the host's activation hook. The library records background entry from UIKit and consumes each sufficiently long background interval once per scene.
 
 Register an interstitial or rewarded screen while it is reachable. Use a different placement ID for screens that can be active independently.
 
@@ -77,6 +77,14 @@ monetization.setRewardedPlacementActive(false, placementID: "credits")
 The default 35-second fullscreen cooldown applies to splash App Open, foreground App Open, interstitial, and frequency interstitial. Rewarded uses an independent cooldown of 0 seconds by default. To set a rewarded interval, pass `frequencyPolicy: .init(rewardedCooldownInterval: 15)` in `AdSettings`. Any configured rewarded impression caps still apply, and the shared presentation lock allows one fullscreen ad on screen at a time.
 
 Foreground App Open requires 30 seconds of background time by default. The splash opportunity defaults to 10 seconds. Session counters reset on process restart. Confirmed impressions and pacing timestamps persist in local app preferences.
+
+With a Remote Config suffix, the following optional keys override host pacing and caps. Absent, empty, or non-numeric values keep the host value. For caps, negative means unlimited and `0` means a hard zero cap. Intervals ignore negative values.
+
+- `fullscreenMinimumInterval_<suffix>`, `foregroundMinimumBackgroundDuration_<suffix>`, `rewardedCooldownInterval_<suffix>`
+- `splashAppOpen_sessionCap_<suffix>`, `splashAppOpen_24hCap_<suffix>`
+- `frequencyAppOpen_sessionCap_<suffix>`, `frequencyAppOpen_24hCap_<suffix>`
+- `interstitial_sessionCap_<suffix>`, `interstitial_24hCap_<suffix>`
+- `frequencyInterstitial_sessionCap_<suffix>`, `frequencyInterstitial_24hCap_<suffix>`
 
 ### Telemetry and debugging
 

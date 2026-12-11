@@ -31,12 +31,18 @@ public final class Monetization {
     }
     public var hasPremiumAccess: Bool { subscriptions.hasActiveSubscription || usesAdsInsteadOfSubscription }
     public var isPrivacyOptionsRequired: Bool { ConsentManager.shared.isPrivacyOptionsRequired }
+    /// True once UMP/ATT and ad SDK initialization have finished and the splash window has opened.
+    public var isReadyForSplashPresentation: Bool { AdDemand.shared.isReadyForSplashPresentation }
+
+    /// Waits for consent, ATT, and SDK initialization before a bounded splash attempt.
+    public func waitUntilConsentAndSDKReady(timeout: TimeInterval = 10) async -> Bool {
+        await AdDemand.shared.waitUntilSplashReady(timeout: timeout)
+    }
 
     /// Call when the first SwiftUI scene has appeared.
     public func start() async {
         guard !didStart else { return }
         didStart = true
-        AdDemand.shared.beginLaunch()
         if FirebaseApp.app() == nil, Bundle.main.url(forResource: "GoogleService-Info", withExtension: "plist") != nil {
             FirebaseApp.configure()
         }
@@ -142,6 +148,7 @@ public final class Monetization {
 
     private func startAds() {
         TrackingManager.shared.startAds {
+            AdDemand.shared.markSplashReady()
             AppOpenAdViewModel.shared.configureAndLoad()
             if AdDemand.shared.launchFinished {
                 Task { @MainActor in AdDemand.shared.warmReachablePlacements() }
